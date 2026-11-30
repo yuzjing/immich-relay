@@ -1,0 +1,28 @@
+# Binaries & Test Artifacts
+bin/
+*.exe
+*.test
+*.out
+
+# Configs & Local Overrides
+config.toml
+*.local.toml
+.env*
+
+# Runtime Storage & Logs
+data/
+storage/
+*.db
+*.sqlite
+*.log
+
+# Frontend (Deno / Vite) & Embedded Build Artifacts
+frontend/node_modules/
+frontend/.vite/
+assets/dist/*
+!assets/dist/.gitkeep
+
+# OS & Editor Files
+.DS_Store
+.vscode/
+.idea/

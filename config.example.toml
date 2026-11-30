@@ -1,0 +1,48 @@
+[app]
+name = "immich-relay"
+env = "development"
+debug = true
+data_dir = "./data"
+
+[server]
+listen = ":8080"
+
+[log]
+level = "info"
+format = "text"
+
+[immich]
+base_url = ""      # 容器内默认 http://immich-server:2283
+external_url = ""  # 用于生成浏览器直达 Immich 链接
+api_key = ""                                    # 单用户模式兜底 (可用 IMMICH_API_KEY)
+
+[relay]
+queued_tag = "gphotos-queued"
+synced_tag = "gphotos-synced"
+skip_tag = "gphotos-skip"
+max_batch_gb = 50
+max_batch_count = 5000
+since_date = ""
+
+[webdav]
+prefix = "/dav"
+username = "pixel"                              # 单用户模式兜底
+password = "change-me-strong-pass"
+
+[notify]
+webhook_url = ""                                # 可选: 巡航触发时 POST JSON 通知
+
+# 可选多用户配置：若配置了 [[users]]，将按用户隔离状态与 WebDAV 账号路由
+# [[users]]
+# slug = "zhaozhao"
+# display_name = "昭昭"
+# immich_api_key = "..."
+# webdav_user = "pixel"
+# webdav_password = "..."
+#
+# [[users]]
+# slug = "wife"
+# display_name = "妻子"
+# immich_api_key = "..."
+# webdav_user = "pixel_wife"
+# webdav_password = "..."

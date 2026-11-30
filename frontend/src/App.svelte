@@ -1,0 +1,1369 @@
+<script lang="ts">
+  type ThemeMode = 'auto' | 'dark' | 'light';
+  type LiveWindow = '60s' | '15m' | '24h';
+  type LimitMode = 'size' | 'count' | 'both';
+
+  interface UserSummary {
+    slug: string;
+    display_name: string;
+  }
+
+  interface LiveMetrics {
+    window: LiveWindow;
+    current_mbps: number;
+    peak_mbps: number;
+    window_total_bytes: number;
+    active_streams: number;
+    total_streamed_bytes: number;
+    series_mbps: number[];
+  }
+
+  interface MemberOverview {
+    user_slug: string;
+    user_name: string;
+    synced_count: number;
+    queued_count: number;
+    pending_count: number;
+    skipped_count: number;
+    synced_bytes: number;
+    pending_bytes: number;
+    active_items: number;
+  }
+
+  interface GlobalOverview {
+    synced_count: number;
+    queued_count: number;
+    pending_count: number;
+    skipped_count: number;
+    synced_bytes: number;
+    pending_bytes: number;
+    live: LiveMetrics;
+    members: MemberOverview[];
+    daily: DailyThroughput[];
+  }
+
+  interface RelayItem {
+    row_id: number;
+    batch_seq: number;
+    id: string;
+    virtual_name: string;
+    original_name: string;
+    type: string;
+    size: number;
+    file_created_at: string;
+    state: string;
+    queued_at: string;
+    pulled_at: string;
+    freed_at: string;
+    synced_at: string;
+  }
+
+  interface AssetDetail {
+    id: string;
+    type: string;
+    originalFileName: string;
+    originalPath: string;
+    localDateTime: string;
+  }
+
+  interface BatchLease {
+    batch_seq: number;
+    status: string;
+    actor: string;
+    created_at: string;
+    items: RelayItem[];
+  }
+
+  interface BatchSummary {
+    batch_seq: number;
+    status: string;
+    actor: string;
+    created_at: string;
+    committed_at: string;
+    total_count: number;
+    synced_count: number;
+    total_bytes: number;
+  }
+
+  interface YearTelemetry {
+    year: number;
+    synced: number;
+    queued: number;
+    pending: number;
+  }
+
+  interface DailyThroughput {
+    date: string;
+    count: number;
+    bytes: number;
+  }
+
+  interface MediaTelemetry {
+    images_synced: number;
+    images_pending: number;
+    videos_synced: number;
+    videos_pending: number;
+  }
+
+  interface AutopilotConfig {
+    enabled: boolean;
+    interval_minutes: number;
+    window_start_hour: number;
+    window_end_hour: number;
+    auto_commit_freed: boolean;
+    auto_next_batch: boolean;
+    last_run_at: string;
+    last_result: string;
+  }
+
+  interface StatusSnapshot {
+    user_slug: string;
+    user_name: string;
+    immich_external_url: string;
+    queued_count: number;
+    synced_count: number;
+    pending_count: number;
+    skipped_count: number;
+    synced_bytes: number;
+    queued_bytes: number;
+    pending_bytes: number;
+    limit_mode: LimitMode;
+    max_batch_gb: number;
+    max_batch_count: number;
+    webdav_prefix: string;
+    webdav_enabled: boolean;
+    metrics_enabled: boolean;
+    stats_cached_at: string;
+    media: MediaTelemetry;
+    yearly: YearTelemetry[];
+    daily: DailyThroughput[];
+    live: LiveMetrics;
+    autopilot: AutopilotConfig;
+    current_batch: BatchLease | null;
+    batches: BatchSummary[];
+  }
+
+  let users = $state<UserSummary[]>([]);
+  let currentUserSlug = $state('');
+  let multiUserMode = $state(
+    typeof localStorage !== 'undefined' ? localStorage.getItem('relay_multi_mode') === '1' : false
+  );
+  let overview = $state<GlobalOverview | null>(null);
+  let status = $state<StatusSnapshot | null>(null);
+
+  let liveWindow = $state<LiveWindow>('60s');
+  let live = $state<LiveMetrics>({
+    window: '60s',
+    current_mbps: 0,
+    peak_mbps: 0,
+    window_total_bytes: 0,
+    active_streams: 0,
+    total_streamed_bytes: 0,
+    series_mbps: Array(60).fill(0)
+  });
+
+  let busy = $state(false);
+  let errorMsg = $state('');
+  let notice = $state('');
+  let confirmKey = $state<string | null>(null);
+  let confirmTimer: number | undefined;
+
+  let theme = $state<ThemeMode>(
+    (typeof localStorage !== 'undefined' && (localStorage.getItem('relay_theme') as ThemeMode)) || 'auto'
+  );
+  let hoverYear = $state<YearTelemetry | null>(null);
+  let hoverDay = $state<DailyThroughput | null>(null);
+
+  let batchFilter = $state<'ALL' | 'QUEUED' | 'PULLED' | 'FREED_ON_PIXEL' | 'VIDEO'>('ALL');
+  let batchPage = $state(0);
+  const PAGE_SIZE = 40;
+
+  let limitMode = $state<LimitMode>('size');
+  let limitGB = $state(50);
+  let limitCount = $state(5000);
+
+  let apDraft = $state<AutopilotConfig>({
+    enabled: false,
+    interval_minutes: 360,
+    window_start_hour: 1,
+    window_end_hour: 6,
+    auto_commit_freed: true,
+    auto_next_batch: true,
+    last_run_at: '',
+    last_result: ''
+  });
+
+  let traceQuery = $state('');
+  let traceState = $state('ALL');
+  let traceResults = $state<RelayItem[]>([]);
+  let inspectedSeq = $state<number | null>(null);
+  let inspectedItems = $state<RelayItem[]>([]);
+  let previewItem = $state<RelayItem | null>(null);
+  let previewDetail = $state<AssetDetail | null>(null);
+
+  const memberColors = ['var(--mauve)', 'var(--teal)', 'var(--peach)', 'var(--sky)', 'var(--pink)'];
+
+  const userParam = $derived(currentUserSlug ? `user=${encodeURIComponent(currentUserSlug)}` : '');
+  const batchItems = $derived(status?.current_batch?.items ?? []);
+  const activeItems = $derived(
+    batchItems.filter((i) => i.state === 'QUEUED' || i.state === 'PULLED' || i.state === 'FREED_ON_PIXEL')
+  );
+  const pulledCount = $derived(activeItems.filter((i) => i.state === 'PULLED').length);
+  const freedCount = $derived(activeItems.filter((i) => i.state === 'FREED_ON_PIXEL').length);
+
+  const batchBytesTotal = $derived(activeItems.reduce((a, i) => a + i.size, 0));
+  const freedBytes = $derived(
+    activeItems.filter((i) => i.state === 'FREED_ON_PIXEL').reduce((a, i) => a + i.size, 0)
+  );
+  const pulledBytes = $derived(
+    activeItems.filter((i) => i.state === 'PULLED').reduce((a, i) => a + i.size, 0)
+  );
+
+  const filteredBatchItems = $derived.by(() => {
+    return activeItems.filter((i) => {
+      if (batchFilter === 'ALL') return true;
+      if (batchFilter === 'VIDEO') return i.type === 'VIDEO';
+      return i.state === batchFilter;
+    });
+  });
+  const totalPages = $derived(Math.max(1, Math.ceil(filteredBatchItems.length / PAGE_SIZE)));
+  const pagedItems = $derived(filteredBatchItems.slice(batchPage * PAGE_SIZE, (batchPage + 1) * PAGE_SIZE));
+
+  const donutSegs = $derived.by(() => {
+    const s = status?.synced_count ?? 0;
+    const q = status?.queued_count ?? 0;
+    const p = status?.pending_count ?? 0;
+    const k = status?.skipped_count ?? 0;
+    const total = Math.max(1, s + q + p + k);
+    const pS = (s / total) * 100;
+    const pQ = (q / total) * 100;
+    const pP = (p / total) * 100;
+    const pK = (k / total) * 100;
+    return {
+      pct: ((s / Math.max(1, s + q + p)) * 100).toFixed(1),
+      segs: [
+        { len: pS, off: 25, color: 'var(--green)' },
+        { len: pQ, off: 25 - pS, color: 'var(--peach)' },
+        { len: pP, off: 25 - pS - pQ, color: 'var(--sky)' },
+        { len: pK, off: 25 - pS - pQ - pP, color: 'var(--pink)' }
+      ]
+    };
+  });
+
+  const maxYearTotal = $derived(
+    Math.max(1, ...(status?.yearly ?? []).map((y) => y.synced + y.queued + y.pending))
+  );
+
+  const dailyChart = $derived.by(() => {
+    const list = status?.daily ?? [];
+    const maxCnt = Math.max(1, ...list.map((d) => d.count));
+    const maxByt = Math.max(1, ...list.map((d) => d.bytes));
+    const w = 360;
+    const h = 92;
+    const step = list.length > 1 ? w / (list.length - 1) : w;
+    const pts = list.map((d, idx) => {
+      const x = idx * step;
+      const y = h - (d.bytes / maxByt) * (h - 14) - 6;
+      return `${x.toFixed(1)},${y.toFixed(1)}`;
+    });
+    return { list, maxCnt, line: pts.join(' ') };
+  });
+
+  // 真实峰值不虚标 1.0，仅用 Math.max(0.1, realPeak) 防止除以零
+  const speedPath = $derived.by(() => {
+    const arr = live.series_mbps ?? [];
+    const realPeak = arr.length > 0 ? Math.max(...arr) : 0;
+    const scaleMax = Math.max(0.1, realPeak);
+    const w = 360;
+    const h = 68;
+    const step = arr.length > 1 ? w / (arr.length - 1) : w;
+    const pts = arr.map((v, idx) => {
+      const x = idx * step;
+      const y = h - (v / scaleMax) * (h - 10) - 4;
+      return `${x.toFixed(1)},${y.toFixed(1)}`;
+    });
+    return {
+      line: pts.join(' '),
+      area: `0,${h} ${pts.join(' ')} ${w},${h}`
+    };
+  });
+
+  const davEndpoint = $derived(
+    typeof window !== 'undefined' && status ? `${window.location.origin}${status.webdav_prefix}` : ''
+  );
+
+  const currentStep = $derived.by(() => {
+    if (!status) return 1;
+    if (!status.current_batch || activeItems.length === 0) return status.pending_count === 0 ? 4 : 1;
+    if (freedCount > 0) return 3;
+    return 2;
+  });
+
+  const apDirty = $derived.by(() => {
+    const saved = status?.autopilot;
+    if (!saved) return false;
+    return (
+      saved.enabled !== apDraft.enabled ||
+      saved.interval_minutes !== apDraft.interval_minutes ||
+      saved.window_start_hour !== apDraft.window_start_hour ||
+      saved.window_end_hour !== apDraft.window_end_hour ||
+      saved.auto_commit_freed !== apDraft.auto_commit_freed ||
+      saved.auto_next_batch !== apDraft.auto_next_batch
+    );
+  });
+
+  const apStatus = $derived.by(() => {
+    const ap = status?.autopilot;
+    if (!ap || !ap.enabled) return { tone: 'paused', label: 'PAUSED · 已停用' };
+    const h = new Date().getHours();
+    const s = ap.window_start_hour;
+    const e = ap.window_end_hour;
+    const inWin = s === e ? true : s < e ? h >= s && h < e : h >= s || h < e;
+    if (!inWin) {
+      return {
+        tone: 'standby',
+        label: `STANDBY · 等待窗口 (${String(s).padStart(2, '0')}:00-${String(e).padStart(2, '0')}:00)`
+      };
+    }
+    if (ap.last_run_at) {
+      const elapsedMin = (Date.now() - new Date(ap.last_run_at).getTime()) / 60000;
+      const remainMin = Math.max(0, Math.ceil(ap.interval_minutes - elapsedMin));
+      if (remainMin > 0) return { tone: 'armed', label: `ARMED · 约 ${remainMin}m 后巡航` };
+    }
+    return { tone: 'armed', label: 'ARMED · 窗口激活待命' };
+  });
+
+  function withUser(path: string): string {
+    if (!userParam) return path;
+    return path.includes('?') ? `${path}&${userParam}` : `${path}?${userParam}`;
+  }
+
+  function setTheme(m: ThemeMode) {
+    theme = m;
+    if (typeof localStorage !== 'undefined') localStorage.setItem('relay_theme', m);
+  }
+
+  function toggleMultiUser() {
+    multiUserMode = !multiUserMode;
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem('relay_multi_mode', multiUserMode ? '1' : '0');
+    }
+    if (multiUserMode && !overview) loadOverview(false);
+  }
+
+  function fmtBytes(bytes: number): string {
+    if (!bytes) return '0 B';
+    const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+    const i = Math.floor(Math.log(bytes) / Math.log(1024));
+    return `${(bytes / 1024 ** i).toFixed(2)} ${units[i]}`;
+  }
+
+  function fmtTime(iso: string): string {
+    if (!iso) return '-';
+    return new Date(iso).toLocaleString('zh-CN', { hour12: false });
+  }
+
+  function armConfirm(key: string, action: () => void) {
+    if (confirmKey === key) {
+      confirmKey = null;
+      clearTimeout(confirmTimer);
+      action();
+      return;
+    }
+    confirmKey = key;
+    clearTimeout(confirmTimer);
+    confirmTimer = window.setTimeout(() => {
+      confirmKey = null;
+    }, 3500);
+  }
+
+  async function fetchLiveMetrics() {
+    try {
+      const res = await fetch(`/api/metrics/live?window=${liveWindow}`);
+      if (res.ok) live = await res.json();
+    } catch {
+      // ignore
+    }
+  }
+
+  async function switchLiveWindow(w: LiveWindow) {
+    liveWindow = w;
+    await fetchLiveMetrics();
+  }
+
+  async function initApp() {
+    try {
+      const res = await fetch('/api/users');
+      const data = await res.json();
+      users = data.users ?? [];
+      if (users.length > 0 && !currentUserSlug) {
+        currentUserSlug = users[0].slug;
+      }
+      if (users.length > 1 && localStorage.getItem('relay_multi_mode') === null) {
+        multiUserMode = true;
+      }
+    } catch {
+      // ignore
+    }
+    await refreshAll(false);
+  }
+
+  async function loadOverview(force: boolean) {
+    try {
+      const res = await fetch(force ? '/api/overview?refresh=1' : '/api/overview');
+      if (res.ok) overview = await res.json();
+    } catch {
+      // ignore
+    }
+  }
+
+  async function switchUser(slug: string) {
+    currentUserSlug = slug;
+    inspectedSeq = null;
+    traceResults = [];
+    batchPage = 0;
+    await refresh(false);
+  }
+
+  async function refresh(force = false) {
+    errorMsg = '';
+    try {
+      const base = force ? `/api/status?refresh=1&window=${liveWindow}` : `/api/status?window=${liveWindow}`;
+      const res = await fetch(withUser(base));
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || '加载失败');
+      status = data;
+      live = data.live ?? live;
+      apDraft = { ...data.autopilot };
+      limitMode = data.limit_mode || 'size';
+      limitGB = data.max_batch_gb;
+      limitCount = data.max_batch_count;
+      if (batchPage >= Math.ceil(filteredBatchItems.length / PAGE_SIZE)) batchPage = 0;
+    } catch (e) {
+      errorMsg = e instanceof Error ? e.message : String(e);
+    }
+  }
+
+  async function refreshAll(force = false) {
+    await refresh(force);
+    if (multiUserMode) await loadOverview(force);
+  }
+
+  async function act(path: string, successText: string, body?: unknown) {
+    busy = true;
+    errorMsg = '';
+    notice = '';
+    try {
+      const res = await fetch(withUser(path), {
+        method: 'POST',
+        headers: body ? { 'Content-Type': 'application/json' } : undefined,
+        body: body ? JSON.stringify(body) : undefined
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || '操作失败');
+      notice = successText;
+      await refreshAll(true);
+      if (traceResults.length > 0 || traceState !== 'ALL') await runTrace();
+    } catch (e) {
+      errorMsg = e instanceof Error ? e.message : String(e);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function inspectBatch(seq: number) {
+    if (inspectedSeq === seq) {
+      inspectedSeq = null;
+      inspectedItems = [];
+      return;
+    }
+    const res = await fetch(withUser(`/api/batches/${seq}/items`));
+    const data = await res.json();
+    if (res.ok) {
+      inspectedSeq = seq;
+      inspectedItems = data.items ?? [];
+    }
+  }
+
+  async function runTrace() {
+    const res = await fetch(
+      withUser(`/api/trace?q=${encodeURIComponent(traceQuery)}&state=${encodeURIComponent(traceState)}`)
+    );
+    const data = await res.json();
+    if (res.ok) traceResults = data.items ?? [];
+  }
+
+  async function openPreview(item: RelayItem) {
+    previewItem = item;
+    previewDetail = null;
+    try {
+      const res = await fetch(withUser(`/api/assets/${item.id}/detail`));
+      if (res.ok) previewDetail = await res.json();
+    } catch {
+      // ignore
+    }
+  }
+
+  async function copyDAV() {
+    if (!davEndpoint) return;
+    await navigator.clipboard.writeText(davEndpoint);
+    notice = `已复制 WebDAV 地址: ${davEndpoint}`;
+  }
+
+  $effect(() => {
+    initApp();
+    const timer = window.setInterval(() => {
+      if (!document.hidden) fetchLiveMetrics();
+    }, 2500);
+    return () => clearInterval(timer);
+  });
+</script>
+
+<div class="root" data-theme={theme}>
+  <div class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="led" class:active={live.active_streams > 0 || currentStep === 2 || currentStep === 3}></span>
+        <span class="title">IMMICH-RELAY</span>
+        <span class="tag">{multiUserMode ? 'FAMILY' : (status?.user_name ?? '...')}</span>
+        {#if live.active_streams > 0}
+          <span class="live-badge mono">LIVE {live.current_mbps.toFixed(1)} MB/s</span>
+        {/if}
+      </div>
+
+      <div class="top-actions">
+        {#if status}
+          <button
+            class="btn-ghost mono"
+            class:mode-on={status.webdav_enabled}
+            disabled={busy}
+            onclick={() => act('/api/settings/webdav', status!.webdav_enabled ? 'WebDAV 通道已暂停' : 'WebDAV 通道已开启', { enabled: !status!.webdav_enabled })}
+          >
+            DAV:{status.webdav_enabled ? 'ON' : 'PAUSED'}
+          </button>
+          <button
+            class="btn-ghost mono"
+            class:mode-on={status.metrics_enabled}
+            disabled={busy}
+            onclick={() => act('/api/settings/metrics', status!.metrics_enabled ? '已关闭 /metrics 暴露' : '已开启 Prometheus /metrics', { enabled: !status!.metrics_enabled })}
+          >
+            Metrics:{status.metrics_enabled ? 'ON' : 'OFF'}
+          </button>
+        {/if}
+        <button class="btn-ghost" class:mode-on={multiUserMode} onclick={toggleMultiUser}>
+          {multiUserMode ? '多用户总览' : '单用户模式'}
+        </button>
+        <div class="theme-group">
+          <button class:active={theme === 'auto'} onclick={() => setTheme('auto')}>AUTO</button>
+          <button class:active={theme === 'dark'} onclick={() => setTheme('dark')}>MACCHIATO</button>
+          <button class:active={theme === 'light'} onclick={() => setTheme('light')}>LATTE</button>
+        </div>
+        {#if davEndpoint}
+          <button class="btn-ghost mono" onclick={copyDAV}>复制DAV</button>
+        {/if}
+        <button class="btn-ghost" onclick={() => refreshAll(true)} disabled={busy}>刷新</button>
+      </div>
+    </header>
+
+    {#if errorMsg}<div class="banner err">ERR: {errorMsg}</div>{/if}
+    {#if notice}<div class="banner ok">{notice}</div>{/if}
+
+    <!-- 家庭总面板 -->
+    {#if multiUserMode && overview}
+      <section class="panel overview-panel">
+        <div class="panel-header">
+          <span class="panel-title">FAMILY OVERVIEW (全局中继总面板)</span>
+          <span class="muted mono">
+            全家已上云 {overview.synced_count.toLocaleString()} ({fmtBytes(overview.synced_bytes)}) ·
+            待传 {overview.pending_count.toLocaleString()} ({fmtBytes(overview.pending_bytes)})
+          </span>
+        </div>
+
+        <div class="member-grid">
+          {#each overview.members as m, idx (m.user_slug)}
+            {@const mTotal = Math.max(1, m.synced_count + m.queued_count + m.pending_count)}
+            {@const mPct = ((m.synced_count / mTotal) * 100).toFixed(1)}
+            <button
+              class="member-card"
+              class:member-active={currentUserSlug === m.user_slug}
+              style={`--m-color: ${memberColors[idx % memberColors.length]}`}
+              onclick={() => switchUser(m.user_slug)}
+            >
+              <div class="member-top">
+                <span class="member-name">{m.user_name}</span>
+                <span class="mono" style="color:var(--m-color);font-weight:800;">{mPct}%</span>
+              </div>
+              <div class="member-bar">
+                <div class="member-fill" style={`width:${mPct}%;background:var(--m-color)`}></div>
+              </div>
+              <div class="member-sub mono">
+                已传 {m.synced_count} ({fmtBytes(m.synced_bytes)}) · 待传 {m.pending_count} ({fmtBytes(m.pending_bytes)})
+              </div>
+            </button>
+          {/each}
+        </div>
+      </section>
+    {/if}
+
+    {#if status}
+      {#if users.length > 1 || multiUserMode}
+        <div class="user-strip">
+          <span class="muted">当前管理用户：</span>
+          <div class="user-tabs">
+            {#each users as u (u.slug)}
+              <button class:active={currentUserSlug === u.slug} onclick={() => switchUser(u.slug)}>
+                {u.display_name || u.slug}
+              </button>
+            {/each}
+          </div>
+        </div>
+      {/if}
+
+      <!-- 1. 四彩 KPI (第3卡回归 ACTIVE QUEUE) -->
+      <section class="kpi-grid">
+        <div class="panel kpi donut-kpi">
+          <svg viewBox="0 0 42 42" class="donut-svg">
+            <circle cx="21" cy="21" r="15.915" fill="transparent" stroke="var(--well)" stroke-width="5" />
+            {#each donutSegs.segs as seg}
+              {#if seg.len > 0}
+                <circle
+                  cx="21"
+                  cy="21"
+                  r="15.915"
+                  fill="transparent"
+                  stroke={seg.color}
+                  stroke-width="5"
+                  stroke-dasharray={`${seg.len} ${100 - seg.len}`}
+                  stroke-dashoffset={seg.off}
+                />
+              {/if}
+            {/each}
+          </svg>
+          <div>
+            <div class="kpi-label">SYNC COVERAGE</div>
+            <div class="kpi-val mauve">{donutSegs.pct}%</div>
+            <div class="kpi-sub">已传 {fmtBytes(status.synced_bytes)}</div>
+          </div>
+        </div>
+
+        <div class="panel kpi">
+          <div class="kpi-label">SYNCED (GOOGLE)</div>
+          <div class="kpi-val green">{status.synced_count.toLocaleString()}</div>
+          <div class="kpi-sub">图 {status.media.images_synced} · 视 {status.media.videos_synced}</div>
+        </div>
+
+        <div class="panel kpi">
+          <div class="kpi-label">ACTIVE QUEUE</div>
+          <div class="kpi-val peach">{activeItems.length.toLocaleString()}</div>
+          <div class="kpi-sub">拉取 {pulledCount} · 释放 {freedCount} · {fmtBytes(batchBytesTotal)}</div>
+        </div>
+
+        <div class="panel kpi">
+          <div class="kpi-label">PENDING BACKLOG</div>
+          <div class="kpi-val sky">{status.pending_count.toLocaleString()}</div>
+          <div class="kpi-sub">待传 {fmtBytes(status.pending_bytes)} · 跳过 {status.skipped_count}</div>
+        </div>
+      </section>
+
+      <!-- 2. 三栏全彩 Grafana 遥测图表 -->
+      <section class="charts-row">
+        <div class="panel chart-panel">
+          <div class="panel-header fixed-head">
+            <span class="panel-title">WEBDAV TRANSFER RATE</span>
+            <div class="speed-ctrl">
+              <span class="hover-readout mono teal">
+                当前 {live.current_mbps.toFixed(1)} MB/s · 峰值 {live.peak_mbps.toFixed(1)} MB/s · 窗口 {fmtBytes(live.window_total_bytes)}
+              </span>
+              <div class="win-tabs">
+                {#each [['60s', '60s'], ['15m', '15m'], ['24h', '24h']] as [w, lbl]}
+                  <button class:active={liveWindow === w} onclick={() => switchLiveWindow(w as LiveWindow)}>{lbl}</button>
+                {/each}
+              </div>
+            </div>
+          </div>
+          <div class="line-box">
+            <svg viewBox="0 0 360 72" preserveAspectRatio="none" class="line-svg">
+              <defs>
+                <linearGradient id="speedGrad" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="0%" stop-color="var(--teal)" stop-opacity="0.38" />
+                  <stop offset="100%" stop-color="var(--teal)" stop-opacity="0.02" />
+                </linearGradient>
+              </defs>
+              <line x1="0" y1="18" x2="360" y2="18" stroke="var(--border)" stroke-dasharray="3 3" stroke-width="0.7" />
+              <line x1="0" y1="36" x2="360" y2="36" stroke="var(--border)" stroke-dasharray="3 3" stroke-width="0.7" />
+              <line x1="0" y1="54" x2="360" y2="54" stroke="var(--border)" stroke-dasharray="3 3" stroke-width="0.7" />
+              <polygon points={speedPath.area} fill="url(#speedGrad)" />
+              <polyline points={speedPath.line} fill="none" stroke="var(--teal)" stroke-width="2" />
+            </svg>
+          </div>
+        </div>
+
+        <div class="panel chart-panel">
+          <div class="panel-header fixed-head">
+            <span class="panel-title">14-DAY THROUGHPUT</span>
+            <span class="hover-readout mono">
+              {#if hoverDay}
+                [{hoverDay.date.slice(5)}] {hoverDay.count}项 · {fmtBytes(hoverDay.bytes)}
+              {:else}
+                <i class="dot lavender-bg"></i>张数 <i class="dot pink-bg"></i>GiB
+              {/if}
+            </span>
+          </div>
+          <div class="combo-box">
+            <div class="combo-bars">
+              {#each dailyChart.list as d (d.date)}
+                <div
+                  class="combo-col"
+                  role="img"
+                  aria-label={d.date}
+                  onmouseenter={() => (hoverDay = d)}
+                  onmouseleave={() => (hoverDay = null)}
+                >
+                  <div class="combo-bar lavender-bg" style={`height:${(d.count / dailyChart.maxCnt) * 100}%`}></div>
+                </div>
+              {/each}
+            </div>
+            <svg viewBox="0 0 360 92" preserveAspectRatio="none" class="combo-line-svg">
+              <polyline points={dailyChart.line} fill="none" stroke="var(--pink)" stroke-width="2.2" />
+            </svg>
+          </div>
+        </div>
+
+        {#if (status.yearly ?? []).length > 0}
+          <div class="panel chart-panel chart-wide">
+            <div class="panel-header fixed-head">
+              <span class="panel-title">YEARLY COVERAGE (按年份覆盖 · 峰值 {maxYearTotal.toLocaleString()})</span>
+              <span class="hover-readout mono">
+                {#if hoverYear}
+                  [{hoverYear.year}] 已上云 {hoverYear.synced} · 队列 {hoverYear.queued} · 待传 {hoverYear.pending}
+                {:else}
+                  <i class="dot green-bg"></i>已上云 <i class="dot peach-bg"></i>队列 <i class="dot sky-bg"></i>待传
+                {/if}
+              </span>
+            </div>
+            <div class="css-bars">
+              <div class="grid-lines">
+                <div></div><div></div><div></div>
+              </div>
+              {#each status.yearly as y (y.year)}
+                {@const hSync = (y.synced / maxYearTotal) * 100}
+                {@const hQueue = (y.queued / maxYearTotal) * 100}
+                {@const hPend = (y.pending / maxYearTotal) * 100}
+                <div
+                  class="bar-slot"
+                  role="img"
+                  aria-label={`${y.year}`}
+                  onmouseenter={() => (hoverYear = y)}
+                  onmouseleave={() => (hoverYear = null)}
+                >
+                  <div class="bar-well">
+                    <div class="seg sky-bg" style={`height:${hPend}%`}></div>
+                    <div class="seg peach-bg" style={`height:${hQueue}%`}></div>
+                    <div class="seg green-bg" style={`height:${hSync}%`}></div>
+                  </div>
+                  <span class="bar-year mono">{y.year}</span>
+                </div>
+              {/each}
+            </div>
+          </div>
+        {/if}
+      </section>
+
+      <!-- 3. 四态事务控制中心 + 三选一上限模式 -->
+      <section class="panel">
+        <div class="panel-header">
+          <div class="stepper">
+            <span class:step-on={currentStep === 1}>1. QUEUED 锁定</span>
+            <span class="sep">/</span>
+            <span class:step-on={currentStep === 2}>2. PULLED 拉取</span>
+            <span class="sep">/</span>
+            <span class:step-on={currentStep === 3}>3. FREED 终端释放</span>
+            <span class="sep">/</span>
+            <span class:step-on={currentStep === 4}>4. SYNCED 归档</span>
+          </div>
+
+          <div class="limit-editor mono">
+            <select bind:value={limitMode}>
+              <option value="size">按容量上限</option>
+              <option value="count">按数量上限</option>
+              <option value="both">双限(先到先停)</option>
+            </select>
+            {#if limitMode !== 'count'}
+              <input type="number" min="1" max="200" bind:value={limitGB} /><span>GiB</span>
+            {/if}
+            {#if limitMode !== 'size'}
+              <input type="number" min="10" max="50000" bind:value={limitCount} /><span>项</span>
+            {/if}
+            <button
+              class="btn-mini"
+              disabled={busy}
+              onclick={() => act('/api/limits', '单批限制策略已保存', { mode: limitMode, max_batch_gb: limitGB, max_batch_count: limitCount })}
+            >
+              保存策略
+            </button>
+          </div>
+        </div>
+
+        <div class="batch-bar">
+          <div class="mono">
+            {#if status.current_batch && activeItems.length > 0}
+              BATCH #{status.current_batch.batch_seq} · {activeItems.length} 项 ({fmtBytes(batchBytesTotal)}) · 已拉取 {pulledCount} · 已释放 {freedCount}
+            {:else}
+              IDLE · 当前限制:
+              {#if status.limit_mode === 'size'}按容量 {status.max_batch_gb} GiB
+              {:else if status.limit_mode === 'count'}按数量 {status.max_batch_count} 项
+              {:else}双限 {status.max_batch_gb} GiB / {status.max_batch_count} 项 (先到即停){/if}
+            {/if}
+          </div>
+
+          <div class="actions">
+            {#if !status.current_batch || activeItems.length === 0}
+              <button
+                class="btn-primary"
+                disabled={busy || status.pending_count === 0}
+                onclick={() => act('/api/batch/next', '已锁定新批次，请在 Pixel XL 使用 RoundSync 拉取')}
+              >
+                锁定下一批 ({status.limit_mode === 'count' ? `${status.max_batch_count} 项` : `${status.max_batch_gb} GB`})
+              </button>
+            {:else}
+              {#if freedCount > 0}
+                <button
+                  class="btn-primary"
+                  class:armed={confirmKey === 'commit-freed'}
+                  disabled={busy}
+                  onclick={() =>
+                    armConfirm('commit-freed', () =>
+                      act('/api/batch/commit?mode=freed', `已提交 ${freedCount} 个终端确认释放的资产`)
+                    )}
+                >
+                  {confirmKey === 'commit-freed' ? '确认提交已释放项?' : `提交已释放 (${freedCount})`}
+                </button>
+              {/if}
+              <button
+                class="btn-ghost"
+                class:armed={confirmKey === 'commit-all'}
+                disabled={busy}
+                onclick={() =>
+                  armConfirm('commit-all', () =>
+                    act('/api/batch/commit', '已强制全部标记为 gphotos-synced')
+                  )}
+              >
+                {confirmKey === 'commit-all' ? '确认全部已传 Google? 再次点击!' : `强制全部 Commit (${activeItems.length})`}
+              </button>
+              <button
+                class="btn-danger"
+                class:armed={confirmKey === 'rollback'}
+                disabled={busy}
+                onclick={() =>
+                  armConfirm('rollback', () =>
+                    act('/api/batch/rollback', '已回滚当前批次并保留审计记录')
+                  )}
+              >
+                {confirmKey === 'rollback' ? '确认回滚?' : '回滚批次'}
+              </button>
+            {/if}
+          </div>
+        </div>
+
+        {#if activeItems.length > 0 && batchBytesTotal > 0}
+          <div class="vol-progress" title="按体积比例: 绿=已释放 / 橙=已拉取 / 蓝=待拉取">
+            <div class="green-bg" style={`width:${(freedBytes / batchBytesTotal) * 100}%`}></div>
+            <div class="peach-bg" style={`width:${(pulledBytes / batchBytesTotal) * 100}%`}></div>
+          </div>
+
+          <div class="filter-bar">
+            <div class="tabs">
+              {#each [['ALL', '全部'], ['QUEUED', '待拉取'], ['PULLED', '已拉取'], ['FREED_ON_PIXEL', '已释放'], ['VIDEO', '仅视频']] as [k, label]}
+                <button
+                  class:tab-on={batchFilter === k}
+                  onclick={() => {
+                    batchFilter = k as typeof batchFilter;
+                    batchPage = 0;
+                  }}
+                >
+                  {label}
+                </button>
+              {/each}
+            </div>
+            <div class="pager mono">
+              <button disabled={batchPage === 0} onclick={() => batchPage--}>&lt;</button>
+              <span>{batchPage + 1}/{totalPages} ({filteredBatchItems.length})</span>
+              <button disabled={batchPage + 1 >= totalPages} onclick={() => batchPage++}>&gt;</button>
+            </div>
+          </div>
+
+          <div class="thumb-grid">
+            {#each pagedItems as item (item.id)}
+              <div
+                class="thumb"
+                class:pulled={item.state === 'PULLED'}
+                class:freed={item.state === 'FREED_ON_PIXEL'}
+              >
+                <button class="thumb-open" onclick={() => openPreview(item)} title={`预览 ${item.original_name}`}>
+                  <img src={withUser(`/api/assets/${item.id}/thumbnail`)} alt={item.original_name} loading="lazy" />
+                </button>
+                <button
+                  class="skip-btn"
+                  disabled={busy}
+                  onclick={() => act(`/api/assets/${item.id}/skip`, `已永久跳过 ${item.original_name}`)}
+                >
+                  跳过
+                </button>
+                <div class="thumb-meta mono">
+                  <span>{item.type === 'VIDEO' ? 'VID' : 'IMG'} {fmtBytes(item.size)}</span>
+                  <span class:green={item.state === 'FREED_ON_PIXEL'} class:peach={item.state === 'PULLED'}>
+                    {item.state === 'FREED_ON_PIXEL' ? 'FREED' : item.state === 'PULLED' ? 'PULLED' : 'QUEUE'}
+                  </span>
+                </div>
+              </div>
+            {/each}
+          </div>
+        {/if}
+      </section>
+
+      <!-- 4. 可控自动巡航 -->
+      <section class="panel">
+        <div class="panel-header">
+          <div class="ap-title-row">
+            <span class="panel-title">AUTOPILOT CONTROLLER</span>
+            <span class={`status-pill mono pill-${apStatus.tone}`}>
+              <i class="pill-dot"></i>
+              {apStatus.label}
+            </span>
+          </div>
+          <span class="muted mono">
+            {#if status.autopilot.last_run_at}
+              上次: {fmtTime(status.autopilot.last_run_at)} · {status.autopilot.last_result}
+            {:else}
+              尚未运行过自动巡航
+            {/if}
+          </span>
+        </div>
+
+        <div class="ap-grid">
+          <label class="toggle"><input type="checkbox" bind:checked={apDraft.enabled} /><span>启用定时巡航</span></label>
+          <label class="toggle"><input type="checkbox" bind:checked={apDraft.auto_commit_freed} /><span>自动提交 FREED_ON_PIXEL</span></label>
+          <label class="toggle"><input type="checkbox" bind:checked={apDraft.auto_next_batch} /><span>空闲时自动锁定下一批</span></label>
+          <label class="num-in"><span>周期(分)</span><input type="number" min="5" bind:value={apDraft.interval_minutes} /></label>
+          <label class="num-in"><span>窗口(时)</span><input type="number" min="0" max="23" bind:value={apDraft.window_start_hour} /><span>-</span><input type="number" min="0" max="23" bind:value={apDraft.window_end_hour} /></label>
+          <div class="actions">
+            <button class="btn-primary" disabled={busy} onclick={() => act('/api/autopilot', '巡航策略已保存', apDraft)}>
+              {apDirty ? '保存策略 *' : '保存策略'}
+            </button>
+            <button class="btn-ghost" disabled={busy} onclick={() => act('/api/autopilot/run', '已触发一次立即巡航')}>
+              立即巡航一次
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <!-- 5. 全链路资产追溯 & 审计 -->
+      <section class="panel">
+        <div class="panel-header">
+          <span class="panel-title">TRACEABILITY & AUDIT LOG (全链路追溯 & 撤回)</span>
+          <div class="trace-box">
+            <select bind:value={traceState} onchange={runTrace}>
+              <option value="ALL">全部状态</option>
+              <option value="SYNCED">已同步 (SYNCED)</option>
+              <option value="SKIPPED">已跳过 (SKIPPED)</option>
+              <option value="REVERTED">已撤回 (REVERTED)</option>
+              <option value="FREED_ON_PIXEL">已释放 (FREED)</option>
+              <option value="PULLED">已拉取 (PULLED)</option>
+              <option value="QUEUED">队列中 (QUEUED)</option>
+            </select>
+            <input
+              type="text"
+              placeholder="文件名或 Asset ID..."
+              bind:value={traceQuery}
+              onkeydown={(e: KeyboardEvent) => e.key === 'Enter' && runTrace()}
+            />
+            <button class="btn-ghost" onclick={runTrace}>查询</button>
+          </div>
+        </div>
+
+        {#if traceResults.length > 0}
+          <div class="table-wrap" style="margin-bottom:14px;">
+            <table>
+              <thead>
+                <tr><th>PREVIEW</th><th>BATCH</th><th>FILE / ASSET ID</th><th>STATE</th><th>TIME</th><th style="text-align:right;">ACTION</th></tr>
+              </thead>
+              <tbody class="mono">
+                {#each traceResults as r (r.row_id)}
+                  <tr>
+                    <td>
+                      <button class="mini-thumb" onclick={() => openPreview(r)}>
+                        <img src={withUser(`/api/assets/${r.id}/thumbnail`)} alt={r.original_name} loading="lazy" />
+                      </button>
+                    </td>
+                    <td>#{r.batch_seq}</td>
+                    <td>
+                      <button class="link-btn" onclick={() => openPreview(r)}>{r.original_name}</button>
+                      <div class="muted" style="font-size:10px;">{r.id}</div>
+                    </td>
+                    <td><span class="state-badge">{r.state}</span></td>
+                    <td>{fmtTime(r.synced_at || r.freed_at || r.pulled_at || r.queued_at)}</td>
+                    <td style="text-align:right;">
+                      <a class="btn-mini link-a" href={`${status.immich_external_url}/photos/${r.id}`} target="_blank" rel="noreferrer">↗ Immich</a>
+                      {#if r.state === 'SKIPPED'}
+                        <button class="btn-mini" disabled={busy} onclick={() => act(`/api/assets/${r.id}/unskip`, `已恢复 ${r.original_name}`)}>恢复同步</button>
+                      {/if}
+                    </td>
+                  </tr>
+                {/each}
+              </tbody>
+            </table>
+          </div>
+        {/if}
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>BATCH</th><th>ACTOR</th><th>CREATED</th><th>PROGRESS</th><th>VOLUME</th><th>STATUS</th><th style="text-align:right;">ACTION</th></tr>
+            </thead>
+            <tbody class="mono">
+              {#if (status.batches ?? []).length === 0}
+                <tr><td colspan="7" class="muted" style="text-align:center;padding:16px;">暂无历史批次记录</td></tr>
+              {:else}
+                {#each (status.batches ?? []) as b (b.batch_seq)}
+                  <tr>
+                    <td>#{b.batch_seq}</td>
+                    <td>{b.actor}</td>
+                    <td>{fmtTime(b.created_at)}</td>
+                    <td>{b.synced_count}/{b.total_count}</td>
+                    <td>{fmtBytes(b.total_bytes)}</td>
+                    <td><span class:green={b.status === 'COMMITTED'} class:peach={b.status === 'ACTIVE'} class:muted={b.status === 'REVERTED' || b.status === 'ROLLED_BACK'}>{b.status}</span></td>
+                    <td style="text-align:right;">
+                      <button class="btn-mini" onclick={() => inspectBatch(b.batch_seq)}>{inspectedSeq === b.batch_seq ? '收起明细' : '明细'}</button>
+                      {#if b.synced_count > 0 && (b.status === 'COMMITTED' || b.status === 'ACTIVE')}
+                        <button
+                          class="btn-mini"
+                          class:armed={confirmKey === `rev-${b.batch_seq}`}
+                          disabled={busy}
+                          onclick={() => armConfirm(`rev-${b.batch_seq}`, () => act(`/api/batches/${b.batch_seq}/revert`, `已撤回 Batch #${b.batch_seq}`))}
+                        >
+                          {confirmKey === `rev-${b.batch_seq}` ? '确认撤回?' : '撤回标签'}
+                        </button>
+                      {/if}
+                    </td>
+                  </tr>
+                  {#if inspectedSeq === b.batch_seq}
+                    <tr>
+                      <td colspan="7" style="background:var(--well);padding:10px 12px;">
+                        <div class="muted" style="margin-bottom:8px;">Batch #{b.batch_seq} 资产明细（点击任意项预览或跳转 Immich）：</div>
+                        <div class="mini-grid">
+                          {#each inspectedItems.slice(0, 60) as it (it.row_id)}
+                            <button class="mini-row-btn" onclick={() => openPreview(it)}>
+                              <img src={withUser(`/api/assets/${it.id}/thumbnail`)} alt={it.original_name} loading="lazy" />
+                              <div class="mini-row-info">
+                                <div>{it.original_name}</div>
+                                <div class="muted">[{it.state}] · {fmtBytes(it.size)}</div>
+                              </div>
+                            </button>
+                          {/each}
+                        </div>
+                      </td>
+                    </tr>
+                  {/if}
+                {/each}
+              {/if}
+            </tbody>
+          </table>
+        </div>
+      </section>
+    {/if}
+  </div>
+
+  {#if previewItem && status}
+    <div class="modal-backdrop" role="presentation" onclick={(e: MouseEvent) => e.target === e.currentTarget && (previewItem = null)}>
+      <div class="modal-card" role="dialog" aria-modal="true">
+        <div class="modal-head">
+          <div class="mono" style="font-weight:700;">{previewItem.original_name}</div>
+          <button class="btn-mini" onclick={() => (previewItem = null)}>关闭</button>
+        </div>
+
+        <div class="modal-media">
+          {#if previewItem.type === 'VIDEO'}
+            <!-- svelte-ignore a11y_media_has_caption -->
+            <video controls autoplay playsinline src={withUser(`/api/assets/${previewItem.id}/video`)}></video>
+          {:else}
+            <img src={withUser(`/api/assets/${previewItem.id}/thumbnail?size=preview`)} alt={previewItem.original_name} />
+          {/if}
+        </div>
+
+        <div class="modal-meta mono">
+          <div><b>状态:</b> {previewItem.state} (Batch #{previewItem.batch_seq}) · <b>大小:</b> {fmtBytes(previewItem.size)}</div>
+          <div><b>时间线:</b> 入队 {fmtTime(previewItem.queued_at)} / 拉取 {fmtTime(previewItem.pulled_at)} / 释放 {fmtTime(previewItem.freed_at)} / 归档 {fmtTime(previewItem.synced_at)}</div>
+          {#if previewDetail}
+            <div><b>拍摄时间:</b> {fmtTime(previewDetail.localDateTime)}</div>
+            <div class="path-line"><b>NAS 路径:</b> {previewDetail.originalPath}</div>
+          {/if}
+        </div>
+
+        <div class="modal-foot">
+          <a class="btn-primary link-a" href={`${status.immich_external_url}/photos/${previewItem.id}`} target="_blank" rel="noreferrer">
+            ↗ 在 Immich 中打开
+          </a>
+          {#if previewItem.state === 'SKIPPED'}
+            <button class="btn-ghost" disabled={busy} onclick={() => act(`/api/assets/${previewItem!.id}/unskip`, '已恢复同步')}>恢复同步</button>
+          {:else if previewItem.state !== 'SYNCED'}
+            <button class="btn-danger" disabled={busy} onclick={() => { act(`/api/assets/${previewItem!.id}/skip`, '已永久跳过'); previewItem = null; }}>永久跳过</button>
+          {/if}
+        </div>
+      </div>
+    </div>
+  {/if}
+</div>
+
+<style>
+  .root {
+    --bg: #1e2030;
+    --panel: #24273a;
+    --well: #181926;
+    --border: #363a4f;
+    --border-soft: #2d3145;
+    --text: #cad3f5;
+    --text-strong: #f4dbd6;
+    --muted: #939ab7;
+    --green: #a6da95;
+    --teal: #8bd5ca;
+    --sky: #7dc4e4;
+    --peach: #f5a97f;
+    --yellow: #eed49f;
+    --lavender: #b7bdf8;
+    --mauve: #c6a0f6;
+    --pink: #f5bde6;
+    --red: #ed8796;
+    --on-accent: #181926;
+    --btn-bg: #363a4f;
+    --primary-bg: #c6a0f6;
+    --primary-text: #181926;
+    --primary-border: #c6a0f6;
+    --danger-bg: rgba(237, 135, 150, 0.18);
+    --danger-text: #ed8796;
+    min-height: 100vh;
+    background: var(--bg);
+    color: var(--text);
+    font-family: system-ui, -apple-system, sans-serif;
+    font-size: 13px;
+  }
+
+  .root[data-theme='light'] {
+    --bg: #eff1f5;
+    --panel: #ffffff;
+    --well: #e6e9ef;
+    --border: #ccd0da;
+    --border-soft: #e6e9ef;
+    --text: #4c4f69;
+    --text-strong: #1e1e2e;
+    --muted: #6c6f85;
+    --green: #40a02b;
+    --teal: #179299;
+    --sky: #04a5e5;
+    --peach: #fe640b;
+    --yellow: #df8e1d;
+    --lavender: #7287fd;
+    --mauve: #8839ef;
+    --pink: #ea76cb;
+    --red: #d20f39;
+    --on-accent: #ffffff;
+    --btn-bg: #e6e9ef;
+    --primary-bg: #8839ef;
+    --primary-text: #ffffff;
+    --primary-border: #8839ef;
+    --danger-bg: #fdecef;
+    --danger-text: #d20f39;
+  }
+
+  @media (prefers-color-scheme: light) {
+    .root[data-theme='auto'] {
+      --bg: #eff1f5;
+      --panel: #ffffff;
+      --well: #e6e9ef;
+      --border: #ccd0da;
+      --border-soft: #e6e9ef;
+      --text: #4c4f69;
+      --text-strong: #1e1e2e;
+      --muted: #6c6f85;
+      --green: #40a02b;
+      --teal: #179299;
+      --sky: #04a5e5;
+      --peach: #fe640b;
+      --yellow: #df8e1d;
+      --lavender: #7287fd;
+      --mauve: #8839ef;
+      --pink: #ea76cb;
+      --red: #d20f39;
+      --on-accent: #ffffff;
+      --btn-bg: #e6e9ef;
+      --primary-bg: #8839ef;
+      --primary-text: #ffffff;
+      --primary-border: #8839ef;
+      --danger-bg: #fdecef;
+      --danger-text: #d20f39;
+    }
+  }
+
+  :global(body) { margin: 0; }
+  .mono { font-family: 'Maple Mono NF CN', ui-monospace, SFMono-Regular, Menlo, monospace; font-variant-numeric: tabular-nums; }
+  .shell { max-width: 1180px; margin: 0 auto; padding: 14px 16px 48px; display: flex; flex-direction: column; gap: 12px; }
+
+  .topbar { position: relative; overflow: hidden; display: flex; justify-content: space-between; align-items: center; padding: 12px 14px 10px; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; flex-wrap: wrap; gap: 8px; box-shadow: 0 2px 10px rgba(0, 0, 0, 0.05); }
+  .topbar::before { content: ''; position: absolute; inset: 0 0 auto 0; height: 3px; background: linear-gradient(90deg, var(--mauve), var(--pink), var(--peach), var(--yellow), var(--green), var(--sky)); }
+
+  .brand { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .title { font-weight: 800; letter-spacing: 0.05em; color: var(--text-strong); }
+  .tag { background: rgba(234, 118, 203, 0.16); color: var(--pink); border: 1px solid rgba(234, 118, 203, 0.35); padding: 2px 9px; border-radius: 999px; font-size: 11px; font-weight: 700; }
+  .live-badge { background: rgba(139, 213, 202, 0.16); color: var(--teal); border: 1px solid var(--teal); padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; }
+  .led { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+  .led.active { background: var(--green); box-shadow: 0 0 8px var(--green); }
+  .top-actions { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+  .mode-on { border-color: var(--teal); color: var(--teal); }
+
+  .user-tabs, .theme-group, .win-tabs { display: inline-flex; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; background: var(--well); padding: 2px; gap: 2px; }
+  .user-tabs button, .theme-group button, .win-tabs button { border: 0; border-radius: 4px; padding: 3px 9px; font-size: 11px; font-weight: 600; background: transparent; color: var(--text); opacity: 0.65; }
+  .user-tabs button:hover, .theme-group button:hover, .win-tabs button:hover { opacity: 1; }
+  .user-tabs button.active, .theme-group button.active, .win-tabs button.active { background: var(--mauve); color: var(--on-accent); opacity: 1; font-weight: 800; box-shadow: 0 1px 4px rgba(0, 0, 0, 0.25); }
+
+  .speed-ctrl { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .user-strip { display: flex; align-items: center; gap: 10px; padding: 4px 2px; }
+  .overview-panel { border-top: 3px solid var(--teal); }
+  .member-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; }
+  .member-card { text-align: left; display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; background: var(--well); border: 1px solid var(--border); border-radius: 6px; }
+  .member-card.member-active { border-color: var(--m-color); box-shadow: 0 0 0 1px var(--m-color); }
+  .member-top { display: flex; justify-content: space-between; align-items: center; width: 100%; }
+  .member-name { font-weight: 700; color: var(--text-strong); }
+  .member-bar { width: 100%; height: 6px; background: var(--panel); border-radius: 99px; overflow: hidden; }
+  .member-fill { height: 100%; border-radius: 99px; }
+  .member-sub { font-size: 11px; color: var(--muted); }
+
+  .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 14px; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.03); }
+  .kpi-grid > .panel:nth-child(1) { border-top: 3px solid var(--mauve); }
+  .kpi-grid > .panel:nth-child(2) { border-top: 3px solid var(--green); }
+  .kpi-grid > .panel:nth-child(3) { border-top: 3px solid var(--peach); }
+  .kpi-grid > .panel:nth-child(4) { border-top: 3px solid var(--sky); }
+
+  .panel-header { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
+  .fixed-head { min-height: 22px; }
+  .panel-title { font-size: 11px; font-weight: 700; letter-spacing: 0.07em; color: var(--muted); }
+  .hover-readout { font-size: 11px; color: var(--text); display: flex; align-items: center; gap: 6px; }
+
+  .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; }
+  .donut-kpi { display: flex; align-items: center; gap: 14px; }
+  .donut-svg { width: 56px; height: 56px; flex-shrink: 0; }
+  .kpi-label { font-size: 11px; color: var(--muted); letter-spacing: 0.06em; font-weight: 600; }
+  .kpi-val { font-size: 25px; font-weight: 800; margin: 4px 0 2px; font-variant-numeric: tabular-nums; }
+  .kpi-sub { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+
+  .green { color: var(--green); }
+  .teal { color: var(--teal); }
+  .peach { color: var(--peach); }
+  .sky { color: var(--sky); }
+  .mauve { color: var(--mauve); }
+  .muted { color: var(--muted); font-size: 12px; }
+  .green-bg { background: var(--green); }
+  .peach-bg { background: var(--peach); }
+  .sky-bg { background: var(--sky); }
+  .lavender-bg { background: var(--lavender); }
+  .pink-bg { background: var(--pink); }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 2px; }
+
+  .charts-row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .chart-wide { grid-column: 1 / -1; }
+  @media (max-width: 820px) { .charts-row { grid-template-columns: 1fr; } }
+
+  .line-box { position: relative; height: 116px; background: var(--well); border: 1px solid var(--border); border-radius: 6px; padding: 8px; box-sizing: border-box; }
+  .line-svg { width: 100%; height: 100%; display: block; }
+
+  .combo-box { position: relative; height: 116px; background: var(--well); border: 1px solid var(--border); border-radius: 6px; padding: 8px; box-sizing: border-box; }
+  .combo-bars { height: 100%; display: flex; align-items: flex-end; gap: 4px; }
+  .combo-col { flex: 1; height: 100%; display: flex; align-items: flex-end; cursor: crosshair; }
+  .combo-col:hover { background: rgba(183, 189, 248, 0.12); }
+  .combo-bar { width: 100%; border-radius: 2px 2px 0 0; opacity: 0.72; }
+  .combo-line-svg { position: absolute; inset: 8px; width: calc(100% - 16px); height: calc(100% - 16px); pointer-events: none; }
+
+  .css-bars { position: relative; display: flex; align-items: stretch; gap: 6px; height: 128px; padding: 10px 8px 6px; background: var(--well); border: 1px solid var(--border); border-radius: 6px; overflow-x: auto; }
+  .grid-lines { position: absolute; inset: 10px 8px 24px; display: flex; flex-direction: column; justify-content: space-between; pointer-events: none; }
+  .grid-lines div { border-top: 1px dashed var(--border); opacity: 0.65; }
+  .bar-slot { position: relative; z-index: 1; flex: 1 0 30px; display: flex; flex-direction: column; align-items: center; cursor: crosshair; }
+  .bar-slot:hover { background: rgba(198, 160, 246, 0.12); border-radius: 4px; }
+  .bar-well { flex: 1; width: 65%; max-width: 24px; display: flex; flex-direction: column; justify-content: flex-end; gap: 1px; }
+  .seg { width: 100%; border-radius: 2px; }
+  .bar-year { margin-top: 6px; font-size: 10px; color: var(--muted); line-height: 1; }
+
+  .stepper { display: flex; gap: 6px; font-size: 12px; color: var(--muted); flex-wrap: wrap; }
+  .stepper .step-on { color: var(--peach); font-weight: 800; }
+  .stepper .sep { opacity: 0.4; }
+  .limit-editor { display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--muted); flex-wrap: wrap; }
+  .limit-editor select, .limit-editor input { padding: 3px 6px; background: var(--well); border: 1px solid var(--border); color: var(--text); border-radius: 4px; font-size: 11px; }
+  .limit-editor input { width: 56px; }
+
+  .batch-bar { display: flex; justify-content: space-between; align-items: center; padding: 10px 12px; background: var(--well); border: 1px solid var(--border); border-radius: 6px; gap: 12px; flex-wrap: wrap; }
+  .vol-progress { display: flex; height: 6px; background: var(--sky); border-radius: 99px; overflow: hidden; margin-top: 10px; opacity: 0.9; }
+  .vol-progress div { height: 100%; transition: width 0.3s ease; }
+
+  .actions { display: flex; gap: 8px; flex-wrap: wrap; }
+  .filter-bar { display: flex; justify-content: space-between; align-items: center; margin-top: 10px; flex-wrap: wrap; gap: 8px; }
+  .tabs, .pager { display: flex; gap: 4px; align-items: center; }
+  .tabs button.tab-on { background: var(--lavender); color: var(--on-accent); border-color: var(--lavender); }
+
+  button, .link-a { border: 1px solid var(--border); border-radius: 6px; padding: 5px 11px; font-size: 12px; font-weight: 600; cursor: pointer; background: var(--btn-bg); color: var(--text); text-decoration: none; display: inline-flex; align-items: center; }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
+  .btn-primary { background: var(--primary-bg); border-color: var(--primary-border); color: var(--primary-text); }
+  .btn-danger { background: var(--danger-bg); border-color: var(--red); color: var(--danger-text); }
+  .btn-ghost { background: var(--well); }
+  .btn-mini { padding: 3px 8px; font-size: 11px; margin-left: 4px; }
+  .link-btn { border: 0; background: transparent; padding: 0; color: var(--sky); font-weight: 600; text-align: left; }
+  .armed { background: var(--yellow) !important; border-color: var(--yellow) !important; color: #181926 !important; }
+
+  .ap-title-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .status-pill { display: inline-flex; align-items: center; gap: 6px; padding: 2px 9px; border-radius: 999px; font-size: 11px; font-weight: 600; border: 1px solid var(--border); background: var(--well); color: var(--muted); }
+  .pill-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
+  .pill-armed { color: var(--green); border-color: var(--green); background: rgba(166, 218, 149, 0.12); }
+  .pill-armed .pill-dot { background: var(--green); box-shadow: 0 0 6px var(--green); }
+  .pill-standby { color: var(--yellow); border-color: var(--yellow); background: rgba(238, 212, 159, 0.12); }
+  .pill-standby .pill-dot { background: var(--yellow); }
+
+  .ap-grid { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+  .toggle { display: flex; align-items: center; gap: 6px; font-size: 12px; cursor: pointer; }
+  .num-in { display: flex; align-items: center; gap: 6px; font-size: 12px; }
+  .num-in input { width: 54px; padding: 4px 6px; background: var(--well); border: 1px solid var(--border); color: var(--text); border-radius: 5px; }
+  .trace-box { display: flex; gap: 6px; flex-wrap: wrap; }
+  .trace-box select, .trace-box input { padding: 4px 8px; background: var(--well); border: 1px solid var(--border); color: var(--text); border-radius: 5px; font-size: 12px; }
+  .trace-box input { width: 190px; }
+
+  .banner { padding: 8px 12px; border-radius: 6px; border: 1px solid; font-size: 12px; }
+  .banner.err { background: rgba(237, 135, 150, 0.14); border-color: var(--red); color: var(--red); }
+  .banner.ok { background: rgba(166, 218, 149, 0.14); border-color: var(--green); color: var(--green); }
+
+  .thumb-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(124px, 1fr)); gap: 8px; margin-top: 10px; }
+  .thumb { position: relative; aspect-ratio: 1; background: var(--well); border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
+  .thumb.pulled { border-color: var(--peach); }
+  .thumb.freed { border-color: var(--green); }
+  .thumb-open { width: 100%; height: 100%; padding: 0; border: 0; background: transparent; display: block; }
+  .thumb-open img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .skip-btn { position: absolute; top: 4px; right: 4px; padding: 2px 6px; font-size: 10px; background: rgba(24, 25, 38, 0.85); color: #cad3f5; border: 1px solid #494d64; opacity: 0; transition: opacity 0.15s; }
+  .thumb:hover .skip-btn { opacity: 1; }
+  .thumb-meta { position: absolute; inset: auto 0 0 0; padding: 3px 6px; font-size: 10px; background: rgba(24, 25, 38, 0.82); color: #cad3f5; display: flex; justify-content: space-between; pointer-events: none; }
+
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th { text-align: left; color: var(--muted); font-size: 11px; padding: 6px 8px; border-bottom: 1px solid var(--border); }
+  td { padding: 7px 8px; border-bottom: 1px solid var(--border-soft); vertical-align: middle; }
+  .mini-thumb { width: 42px; height: 42px; padding: 0; border-radius: 5px; overflow: hidden; border: 1px solid var(--border); }
+  .mini-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .state-badge { background: rgba(245, 189, 230, 0.16); color: var(--pink); padding: 2px 7px; border-radius: 4px; font-size: 11px; font-weight: 700; }
+
+  .mini-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 6px; max-height: 260px; overflow-y: auto; }
+  .mini-row-btn { display: flex; align-items: center; gap: 8px; padding: 4px 6px; background: var(--panel); text-align: left; }
+  .mini-row-btn img { width: 34px; height: 34px; object-fit: cover; border-radius: 4px; flex-shrink: 0; }
+  .mini-row-info { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 11px; }
+
+  .modal-backdrop { position: fixed; inset: 0; background: rgba(17, 17, 27, 0.72); backdrop-filter: blur(4px); display: flex; align-items: center; justify-content: center; padding: 16px; z-index: 50; }
+  .modal-card { width: 100%; max-width: 760px; max-height: 92vh; overflow-y: auto; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px; display: flex; flex-direction: column; gap: 12px; }
+  .modal-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .modal-media { background: var(--well); border-radius: 6px; display: flex; justify-content: center; align-items: center; max-height: 55vh; overflow: hidden; }
+  .modal-media img, .modal-media video { max-width: 100%; max-height: 55vh; display: block; }
+  .modal-meta { font-size: 11px; display: flex; flex-direction: column; gap: 4px; background: var(--well); padding: 10px; border-radius: 6px; border: 1px solid var(--border); }
+  .path-line { word-break: break-all; color: var(--muted); }
+  .modal-foot { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
+</style>

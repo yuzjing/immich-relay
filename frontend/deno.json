@@ -1,0 +1,24 @@
+{
+  "tasks": {
+    "dev": "deno run -A npm:vite dev",
+    "build": "deno run -A npm:vite build",
+    "preview": "deno run -A npm:vite preview",
+    "fmt": "deno fmt",
+    "lint": "deno lint"
+  },
+  "nodeModulesDir": "auto",
+  "imports": {
+    "@sveltejs/vite-plugin-svelte": "npm:@sveltejs/vite-plugin-svelte@^5.0.0",
+    "svelte": "npm:svelte@^5.0.0",
+    "vite": "npm:vite@^6.0.0",
+    "typescript": "npm:typescript@^5.7.0"
+  },
+  "fmt": {
+    "unstable": ["fmt-component"],
+    "exclude": ["node_modules", ".vite"]
+  },
+  "lint": {
+    "include": ["src/**/*.{ts,js,svelte}"],
+    "exclude": ["node_modules", ".vite"]
+  }
+}

@@ -1,0 +1,372 @@
+package app
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"strconv"
+	"sync/atomic"
+	"time"
+
+	"github.com/yuzjing/immich-relay/assets"
+	"github.com/yuzjing/immich-relay/internal/config"
+)
+
+type Application struct {
+	cfg *config.Config
+}
+
+func New(cfg *config.Config) *Application {
+	return &Application{cfg: cfg}
+}
+
+func (a *Application) Run(ctx context.Context) error {
+	meter := NewBandwidthMeter()
+	bySlug, ordered, byDAVUser, db, err := InitManagers(ctx, a.cfg, meter)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+
+	var webdavEnabled atomic.Bool
+	webdavEnabled.Store(loadBoolSetting(db, "global:webdav_enabled", true))
+
+	var metricsEnabled atomic.Bool
+	metricsEnabled.Store(loadBoolSetting(db, "global:metrics_enabled", a.cfg.Server.MetricsEnabled))
+
+	resolveMgr := func(r *http.Request) *RelayManager {
+		if slug := r.URL.Query().Get("user"); slug != "" {
+			if m, ok := bySlug[slug]; ok {
+				return m
+			}
+		}
+		return ordered[0]
+	}
+
+	// 每分钟：流量桶落盘 + 自动巡航调度
+	go func() {
+		ticker := time.NewTicker(time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				meter.FlushToDB(db)
+				for _, m := range ordered {
+					res, err := m.RunAutopilotCycle(ctx, false)
+					if err != nil {
+						slog.Warn("自动巡航异常", "user", m.slug, "err", err)
+					} else if res != "disabled" && res != "outside window" && res != "cooldown" {
+						slog.Info("自动巡航执行", "user", m.slug, "result", res)
+					}
+				}
+			}
+		}
+	}()
+
+	mux := http.NewServeMux()
+
+	mux.HandleFunc("GET /api/health", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	})
+
+	// 标准 Prometheus OpenMetrics 端点 (受控开关，仅读内存缓存)
+	mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, r *http.Request) {
+		if !metricsEnabled.Load() {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+		meter.WritePrometheus(w, ordered, webdavEnabled.Load())
+	})
+
+	mux.HandleFunc("GET /api/users", func(w http.ResponseWriter, r *http.Request) {
+		list := make([]UserSummary, 0, len(ordered))
+		for _, m := range ordered {
+			list = append(list, UserSummary{Slug: m.slug, DisplayName: m.displayName})
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"users": list})
+	})
+
+	mux.HandleFunc("GET /api/overview", func(w http.ResponseWriter, r *http.Request) {
+		force := r.URL.Query().Get("refresh") == "1"
+		ov, err := BuildGlobalOverview(r.Context(), ordered, meter, force, webdavEnabled.Load(), metricsEnabled.Load())
+		if err != nil {
+			writeErr(w, http.StatusBadGateway, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, ov)
+	})
+
+	mux.HandleFunc("GET /api/metrics/live", func(w http.ResponseWriter, r *http.Request) {
+		win := r.URL.Query().Get("window")
+		writeJSON(w, http.StatusOK, meter.Snapshot(win, db))
+	})
+
+	mux.HandleFunc("GET /api/status", func(w http.ResponseWriter, r *http.Request) {
+		m := resolveMgr(r)
+		force := r.URL.Query().Get("refresh") == "1"
+		win := r.URL.Query().Get("window")
+		st, err := m.Status(r.Context(), force, win, webdavEnabled.Load(), metricsEnabled.Load())
+		if err != nil {
+			writeErr(w, http.StatusBadGateway, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, st)
+	})
+
+	mux.HandleFunc("POST /api/settings/webdav", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Enabled bool `json:"enabled"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		if err := saveBoolSetting(db, "global:webdav_enabled", body.Enabled); err != nil {
+			writeErr(w, http.StatusInternalServerError, err)
+			return
+		}
+		webdavEnabled.Store(body.Enabled)
+		writeJSON(w, http.StatusOK, map[string]bool{"enabled": body.Enabled})
+	})
+
+	mux.HandleFunc("POST /api/settings/metrics", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Enabled bool `json:"enabled"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		if err := saveBoolSetting(db, "global:metrics_enabled", body.Enabled); err != nil {
+			writeErr(w, http.StatusInternalServerError, err)
+			return
+		}
+		metricsEnabled.Store(body.Enabled)
+		writeJSON(w, http.StatusOK, map[string]bool{"enabled": body.Enabled})
+	})
+
+	mux.HandleFunc("POST /api/limits", func(w http.ResponseWriter, r *http.Request) {
+		m := resolveMgr(r)
+		var body RelayLimits
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		if err := m.UpdateLimits(body.Mode, body.MaxBatchGB, body.MaxBatchCount); err != nil {
+			writeErr(w, http.StatusInternalServerError, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, body)
+	})
+
+	mux.HandleFunc("POST /api/batch/next", func(w http.ResponseWriter, r *http.Request) {
+		m := resolveMgr(r)
+		batch, err := m.NextBatch(r.Context(), "manual")
+		if err != nil {
+			writeErr(w, http.StatusConflict, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"batch": batch})
+	})
+
+	mux.HandleFunc("POST /api/batch/commit", func(w http.ResponseWriter, r *http.Request) {
+		m := resolveMgr(r)
+		onlyFreed := r.URL.Query().Get("mode") == "freed"
+		count, err := m.CommitBatch(r.Context(), onlyFreed, "manual")
+		if err != nil {
+			writeErr(w, http.StatusBadGateway, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]int{"committed": count})
+	})
+
+	mux.HandleFunc("POST /api/batch/rollback", func(w http.ResponseWriter, r *http.Request) {
+		m := resolveMgr(r)
+		count, err := m.RollbackBatch(r.Context(), "manual")
+		if err != nil {
+			writeErr(w, http.StatusBadGateway, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]int{"rolled_back": count})
+	})
+
+	mux.HandleFunc("POST /api/batches/{seq}/revert", func(w http.ResponseWriter, r *http.Request) {
+		m := resolveMgr(r)
+		seq, err := strconv.ParseInt(r.PathValue("seq"), 10, 64)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, errors.New("无效的批次序号"))
+			return
+		}
+		count, err := m.RevertBatch(r.Context(), seq, "manual")
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]int{"reverted": count})
+	})
+
+	mux.HandleFunc("GET /api/batches/{seq}/items", func(w http.ResponseWriter, r *http.Request) {
+		m := resolveMgr(r)
+		seq, err := strconv.ParseInt(r.PathValue("seq"), 10, 64)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, errors.New("无效的批次序号"))
+			return
+		}
+		items, err := m.GetBatchItems(seq)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"items": items})
+	})
+
+	mux.HandleFunc("GET /api/trace", func(w http.ResponseWriter, r *http.Request) {
+		m := resolveMgr(r)
+		q := r.URL.Query().Get("q")
+		st := r.URL.Query().Get("state")
+		items, err := m.TraceAssets(q, st, 120)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"items": items})
+	})
+
+	mux.HandleFunc("POST /api/assets/{id}/skip", func(w http.ResponseWriter, r *http.Request) {
+		m := resolveMgr(r)
+		if err := m.SkipAsset(r.Context(), r.PathValue("id"), "manual"); err != nil {
+			writeErr(w, http.StatusBadGateway, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "skipped"})
+	})
+
+	mux.HandleFunc("POST /api/assets/{id}/unskip", func(w http.ResponseWriter, r *http.Request) {
+		m := resolveMgr(r)
+		if err := m.UnskipAsset(r.Context(), r.PathValue("id"), "manual"); err != nil {
+			writeErr(w, http.StatusBadGateway, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "unskipped"})
+	})
+
+	mux.HandleFunc("GET /api/assets/{id}/detail", func(w http.ResponseWriter, r *http.Request) {
+		m := resolveMgr(r)
+		d, err := m.immich.GetAssetDetail(r.Context(), r.PathValue("id"))
+		if err != nil {
+			writeErr(w, http.StatusBadGateway, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, d)
+	})
+
+	mux.HandleFunc("GET /api/assets/{id}/thumbnail", func(w http.ResponseWriter, r *http.Request) {
+		m := resolveMgr(r)
+		resp, err := m.immich.GetThumbnail(r.Context(), r.PathValue("id"), r.URL.Query().Get("size"))
+		if err != nil {
+			writeErr(w, http.StatusBadGateway, err)
+			return
+		}
+		defer resp.Body.Close()
+		if ct := resp.Header.Get("Content-Type"); ct != "" {
+			w.Header().Set("Content-Type", ct)
+		}
+		w.Header().Set("Cache-Control", "public, max-age=86400")
+		w.WriteHeader(resp.StatusCode)
+		_, _ = io.Copy(w, resp.Body)
+	})
+
+	mux.HandleFunc("GET /api/assets/{id}/video", func(w http.ResponseWriter, r *http.Request) {
+		m := resolveMgr(r)
+		resp, err := m.immich.OpenVideoPlayback(r.Context(), r.PathValue("id"), r.Header.Get("Range"))
+		if err != nil {
+			writeErr(w, http.StatusBadGateway, err)
+			return
+		}
+		defer resp.Body.Close()
+		for _, h := range []string{"Content-Type", "Content-Length", "Content-Range", "Accept-Ranges"} {
+			if v := resp.Header.Get(h); v != "" {
+				w.Header().Set(h, v)
+			}
+		}
+		w.WriteHeader(resp.StatusCode)
+		_, _ = io.Copy(w, resp.Body)
+	})
+
+	mux.HandleFunc("POST /api/autopilot", func(w http.ResponseWriter, r *http.Request) {
+		m := resolveMgr(r)
+		var body AutopilotConfig
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		if err := m.UpdateAutopilot(body); err != nil {
+			writeErr(w, http.StatusInternalServerError, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "updated"})
+	})
+
+	mux.HandleFunc("POST /api/autopilot/run", func(w http.ResponseWriter, r *http.Request) {
+		m := resolveMgr(r)
+		res, err := m.RunAutopilotCycle(r.Context(), true)
+		if err != nil {
+			writeErr(w, http.StatusBadGateway, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"result": res})
+	})
+
+	davPrefix := a.cfg.WebDAV.Prefix
+	davHandler := NewMultiWebDAVHandler(davPrefix, a.cfg.Users, byDAVUser, ordered[0], webdavEnabled.Load)
+	mux.Handle(davPrefix+"/", davHandler)
+	mux.Handle(davPrefix, davHandler)
+
+	distFS, err := assets.DistFS()
+	if err != nil {
+		return err
+	}
+	mux.Handle("/", http.FileServerFS(distFS))
+
+	srv := &http.Server{
+		Addr:              a.cfg.Server.Listen,
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		slog.Info("HTTP & WebDAV 服务监听中", "addr", a.cfg.Server.Listen, "users", len(ordered), "webdav", davPrefix)
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+		}
+		close(errCh)
+	}()
+
+	select {
+	case err := <-errCh:
+		return err
+	case <-ctx.Done():
+		slog.Info("收到退出信号，正在落盘流量统计并优雅关闭...")
+		meter.FlushToDB(db)
+		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		return srv.Shutdown(shutCtx)
+	}
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeErr(w http.ResponseWriter, code int, err error) {
+	writeJSON(w, code, map[string]string{"error": err.Error()})
+}

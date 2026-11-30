@@ -1,0 +1,1207 @@
+package app
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/yuzjing/immich-relay/internal/config"
+	"github.com/yuzjing/immich-relay/internal/plugin"
+)
+
+const (
+	StateQueued       = "QUEUED"
+	StatePulled       = "PULLED"
+	StateFreedOnPixel = "FREED_ON_PIXEL"
+	StateSynced       = "SYNCED"
+	StateSkipped      = "SKIPPED"
+	StateUnskipped    = "UNSKIPPED"
+	StateRolledBack   = "ROLLED_BACK"
+	StateReverted     = "REVERTED"
+)
+
+const statsCacheTTL = 5 * time.Minute
+
+type RelayLimits struct {
+	Mode          string `json:"mode"` // size | count | both
+	MaxBatchGB    int64  `json:"max_batch_gb"`
+	MaxBatchCount int    `json:"max_batch_count"`
+}
+
+type RelayItem struct {
+	RowID         int64  `json:"row_id"`
+	BatchSeq      int64  `json:"batch_seq"`
+	ID            string `json:"id"`
+	VirtualName   string `json:"virtual_name"`
+	OriginalName  string `json:"original_name"`
+	Type          string `json:"type"`
+	Size          int64  `json:"size"`
+	FileCreatedAt string `json:"file_created_at"`
+	State         string `json:"state"`
+	QueuedAt      string `json:"queued_at"`
+	PulledAt      string `json:"pulled_at"`
+	FreedAt       string `json:"freed_at"`
+	SyncedAt      string `json:"synced_at"`
+}
+
+type BatchLease struct {
+	BatchSeq  int64       `json:"batch_seq"`
+	Status    string      `json:"status"`
+	Actor     string      `json:"actor"`
+	CreatedAt string      `json:"created_at"`
+	Items     []RelayItem `json:"items"`
+}
+
+type BatchSummary struct {
+	BatchSeq    int64  `json:"batch_seq"`
+	Status      string `json:"status"`
+	Actor       string `json:"actor"`
+	CreatedAt   string `json:"created_at"`
+	CommittedAt string `json:"committed_at"`
+	TotalCount  int    `json:"total_count"`
+	SyncedCount int    `json:"synced_count"`
+	TotalBytes  int64  `json:"total_bytes"`
+}
+
+type AuditEvent struct {
+	ID        int64  `json:"id"`
+	CreatedAt string `json:"created_at"`
+	Action    string `json:"action"`
+	Actor     string `json:"actor"`
+	BatchSeq  int64  `json:"batch_seq"`
+	AssetID   string `json:"asset_id"`
+	Detail    string `json:"detail"`
+}
+
+type YearTelemetry struct {
+	Year    int `json:"year"`
+	Synced  int `json:"synced"`
+	Queued  int `json:"queued"`
+	Pending int `json:"pending"`
+}
+
+type DailyThroughput struct {
+	Date  string `json:"date"`
+	Count int    `json:"count"`
+	Bytes int64  `json:"bytes"`
+}
+
+type MediaTelemetry struct {
+	ImagesSynced  int `json:"images_synced"`
+	ImagesPending int `json:"images_pending"`
+	VideosSynced  int `json:"videos_synced"`
+	VideosPending int `json:"videos_pending"`
+}
+
+type AutopilotConfig struct {
+	Enabled         bool   `json:"enabled"`
+	IntervalMinutes int    `json:"interval_minutes"`
+	WindowStartHour int    `json:"window_start_hour"`
+	WindowEndHour   int    `json:"window_end_hour"`
+	AutoCommitFreed bool   `json:"auto_commit_freed"`
+	AutoNextBatch   bool   `json:"auto_next_batch"`
+	LastRunAt       string `json:"last_run_at"`
+	LastResult      string `json:"last_result"`
+}
+
+type UserSummary struct {
+	Slug        string `json:"slug"`
+	DisplayName string `json:"display_name"`
+}
+
+type StatusSnapshot struct {
+	UserSlug          string            `json:"user_slug"`
+	UserName          string            `json:"user_name"`
+	ImmichExternalURL string            `json:"immich_external_url"`
+	QueuedCount       int               `json:"queued_count"`
+	SyncedCount       int               `json:"synced_count"`
+	PendingCount      int               `json:"pending_count"`
+	SkippedCount      int               `json:"skipped_count"`
+	SyncedBytes       int64             `json:"synced_bytes"`
+	QueuedBytes       int64             `json:"queued_bytes"`
+	PendingBytes      int64             `json:"pending_bytes"`
+	LimitMode         string            `json:"limit_mode"`
+	MaxBatchGB        int64             `json:"max_batch_gb"`
+	MaxBatchCount     int               `json:"max_batch_count"`
+	WebDAVPrefix      string            `json:"webdav_prefix"`
+	WebDAVEnabled     bool              `json:"webdav_enabled"`
+	MetricsEnabled    bool              `json:"metrics_enabled"`
+	StatsCachedAt     time.Time         `json:"stats_cached_at"`
+	Media             MediaTelemetry    `json:"media"`
+	Yearly            []YearTelemetry   `json:"yearly"`
+	Daily             []DailyThroughput `json:"daily"`
+	Live              LiveMetrics       `json:"live"`
+	Autopilot         AutopilotConfig   `json:"autopilot"`
+	CurrentBatch      *BatchLease       `json:"current_batch"`
+	Batches           []BatchSummary    `json:"batches"`
+	RecentEvents      []AuditEvent      `json:"recent_events"`
+}
+
+type MemberOverview struct {
+	UserSlug     string `json:"user_slug"`
+	UserName     string `json:"user_name"`
+	SyncedCount  int    `json:"synced_count"`
+	QueuedCount  int    `json:"queued_count"`
+	PendingCount int    `json:"pending_count"`
+	SkippedCount int    `json:"skipped_count"`
+	SyncedBytes  int64  `json:"synced_bytes"`
+	PendingBytes int64  `json:"pending_bytes"`
+	ActiveItems  int    `json:"active_items"`
+}
+
+type GlobalOverview struct {
+	SyncedCount  int               `json:"synced_count"`
+	QueuedCount  int               `json:"queued_count"`
+	PendingCount int               `json:"pending_count"`
+	SkippedCount int               `json:"skipped_count"`
+	SyncedBytes  int64             `json:"synced_bytes"`
+	PendingBytes int64             `json:"pending_bytes"`
+	Live         LiveMetrics       `json:"live"`
+	Members      []MemberOverview  `json:"members"`
+	Daily        []DailyThroughput `json:"daily"`
+}
+
+type cachedImmichStats struct {
+	fetchedAt time.Time
+	queued    plugin.StatsBreakdown
+	synced    plugin.StatsBreakdown
+	pending   plugin.StatsBreakdown
+	skipped   int
+}
+
+type RelayManager struct {
+	mu          sync.RWMutex
+	slug        string
+	displayName string
+	cfg         *config.Config
+	immich      *plugin.ImmichClient
+	db          *sql.DB
+	meter       *BandwidthMeter
+	user        *plugin.UserMe
+	queuedTag   plugin.Tag
+	syncedTag   plugin.Tag
+	skipTag     plugin.Tag
+	limits      RelayLimits
+	autopilot   AutopilotConfig
+	cache       *cachedImmichStats
+}
+
+func InitManagers(ctx context.Context, cfg *config.Config, meter *BandwidthMeter) (map[string]*RelayManager, []*RelayManager, map[string]*RelayManager, *sql.DB, error) {
+	if err := os.MkdirAll(cfg.App.DataDir, 0o755); err != nil {
+		return nil, nil, nil, nil, fmt.Errorf("创建 data_dir 失败: %w", err)
+	}
+	db, err := openRelayDB(filepath.Join(cfg.App.DataDir, "relay.db"))
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+
+	bySlug := make(map[string]*RelayManager)
+	byDAVUser := make(map[string]*RelayManager)
+	ordered := make([]*RelayManager, 0, len(cfg.Users))
+
+	for i, u := range cfg.Users {
+		if i == 0 && u.Slug != "default" {
+			_, _ = db.Exec(`UPDATE batches SET user_slug = ? WHERE user_slug = 'default'`, u.Slug)
+			_, _ = db.Exec(`UPDATE batch_items SET user_slug = ? WHERE user_slug = 'default'`, u.Slug)
+			_, _ = db.Exec(`UPDATE audit_events SET user_slug = ? WHERE user_slug = 'default'`, u.Slug)
+		}
+
+		client := plugin.NewImmichClient(cfg.Immich.BaseURL, u.ImmichAPIKey)
+		mgr, err := newRelayManager(ctx, db, cfg, u, client, meter)
+		if err != nil {
+			db.Close()
+			return nil, nil, nil, nil, fmt.Errorf("初始化用户 %s 失败: %w", u.Slug, err)
+		}
+		bySlug[u.Slug] = mgr
+		ordered = append(ordered, mgr)
+		if u.WebDAVUser != "" {
+			byDAVUser[u.WebDAVUser] = mgr
+		}
+	}
+	return bySlug, ordered, byDAVUser, db, nil
+}
+
+func newRelayManager(ctx context.Context, db *sql.DB, cfg *config.Config, uCfg config.UserAccountConfig, immich *plugin.ImmichClient, meter *BandwidthMeter) (*RelayManager, error) {
+	apCfg, err := loadAutopilotConfig(db, uCfg.Slug)
+	if err != nil {
+		return nil, err
+	}
+	lim, err := loadRelayLimits(db, uCfg.Slug, cfg.Relay.LimitMode, cfg.Relay.MaxBatchGB, cfg.Relay.MaxBatchCount)
+	if err != nil {
+		return nil, err
+	}
+	me, err := immich.GetMe(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("连接 Immich 鉴权失败: %w", err)
+	}
+	qTag, err := immich.EnsureTag(ctx, cfg.Relay.QueuedTag)
+	if err != nil {
+		return nil, err
+	}
+	sTag, err := immich.EnsureTag(ctx, cfg.Relay.SyncedTag)
+	if err != nil {
+		return nil, err
+	}
+	kTag, err := immich.EnsureTag(ctx, cfg.Relay.SkipTag)
+	if err != nil {
+		return nil, err
+	}
+
+	disp := uCfg.DisplayName
+	if disp == "" {
+		disp = me.Name
+	}
+
+	slog.Info("用户中继实例就绪", "slug", uCfg.Slug, "display", disp, "limit_mode", lim.Mode, "max_gb", lim.MaxBatchGB)
+	return &RelayManager{
+		slug:        uCfg.Slug,
+		displayName: disp,
+		cfg:         cfg,
+		immich:      immich,
+		db:          db,
+		meter:       meter,
+		user:        me,
+		queuedTag:   qTag,
+		syncedTag:   sTag,
+		skipTag:     kTag,
+		limits:      lim,
+		autopilot:   apCfg,
+	}, nil
+}
+
+func BuildGlobalOverview(ctx context.Context, ordered []*RelayManager, meter *BandwidthMeter, force bool, webdavOn, metricsOn bool) (*GlobalOverview, error) {
+	snaps := make([]*StatusSnapshot, len(ordered))
+	errs := make([]error, len(ordered))
+	var wg sync.WaitGroup
+	for i, m := range ordered {
+		wg.Add(1)
+		go func(idx int, mgr *RelayManager) {
+			defer wg.Done()
+			snaps[idx], errs[idx] = mgr.Status(ctx, force, "60s", webdavOn, metricsOn)
+		}(i, m)
+	}
+	wg.Wait()
+	if err := errors.Join(errs...); err != nil {
+		return nil, err
+	}
+
+	ov := &GlobalOverview{
+		Live:    meter.Snapshot("60s", ordered[0].db),
+		Members: make([]MemberOverview, 0, len(snaps)),
+	}
+	dailyMap := make(map[string]*DailyThroughput)
+
+	for _, s := range snaps {
+		ov.SyncedCount += s.SyncedCount
+		ov.QueuedCount += s.QueuedCount
+		ov.PendingCount += s.PendingCount
+		ov.SkippedCount += s.SkippedCount
+		ov.SyncedBytes += s.SyncedBytes
+		ov.PendingBytes += s.PendingBytes + s.QueuedBytes
+
+		activeN := 0
+		if s.CurrentBatch != nil {
+			for _, it := range s.CurrentBatch.Items {
+				if it.State == StateQueued || it.State == StatePulled || it.State == StateFreedOnPixel {
+					activeN++
+				}
+			}
+		}
+
+		ov.Members = append(ov.Members, MemberOverview{
+			UserSlug:     s.UserSlug,
+			UserName:     s.UserName,
+			SyncedCount:  s.SyncedCount,
+			QueuedCount:  s.QueuedCount,
+			PendingCount: s.PendingCount,
+			SkippedCount: s.SkippedCount,
+			SyncedBytes:  s.SyncedBytes,
+			PendingBytes: s.PendingBytes + s.QueuedBytes,
+			ActiveItems:  activeN,
+		})
+
+		for _, d := range s.Daily {
+			acc, ok := dailyMap[d.Date]
+			if !ok {
+				cp := d
+				dailyMap[d.Date] = &cp
+			} else {
+				acc.Count += d.Count
+				acc.Bytes += d.Bytes
+			}
+		}
+	}
+
+	ov.Daily = make([]DailyThroughput, 0, 14)
+	for i := 13; i >= 0; i-- {
+		d := time.Now().AddDate(0, 0, -i).Format("2006-01-02")
+		if v, ok := dailyMap[d]; ok {
+			ov.Daily = append(ov.Daily, *v)
+		} else {
+			ov.Daily = append(ov.Daily, DailyThroughput{Date: d})
+		}
+	}
+	return ov, nil
+}
+
+func (m *RelayManager) invalidateCacheLocked() {
+	m.cache = nil
+}
+
+func (m *RelayManager) Status(ctx context.Context, forceRefresh bool, window string, webdavOn, metricsOn bool) (*StatusSnapshot, error) {
+	m.mu.RLock()
+	c := m.cache
+	m.mu.RUnlock()
+
+	if forceRefresh || c == nil || time.Since(c.fetchedAt) > statsCacheTTL {
+		var (
+			qStats, sStats, pStats, kStats plugin.StatsBreakdown
+			qErr, sErr, pErr, kErr         error
+			wg                             sync.WaitGroup
+		)
+		exclude := []string{m.queuedTag.ID, m.syncedTag.ID, m.skipTag.ID}
+		wg.Add(4)
+		go func() { defer wg.Done(); qStats, qErr = m.immich.StatsByTag(ctx, m.user.ID, m.queuedTag.ID) }()
+		go func() { defer wg.Done(); sStats, sErr = m.immich.StatsByTag(ctx, m.user.ID, m.syncedTag.ID) }()
+		go func() {
+			defer wg.Done()
+			pStats, pErr = m.immich.StatsPending(ctx, m.user.ID, exclude, m.cfg.Relay.SinceDate)
+		}()
+		go func() { defer wg.Done(); kStats, kErr = m.immich.StatsByTag(ctx, m.user.ID, m.skipTag.ID) }()
+		wg.Wait()
+
+		if err := errors.Join(qErr, sErr, pErr, kErr); err != nil {
+			return nil, err
+		}
+		c = &cachedImmichStats{
+			fetchedAt: time.Now(),
+			queued:    qStats,
+			synced:    sStats,
+			pending:   pStats,
+			skipped:   kStats.Total,
+		}
+		m.mu.Lock()
+		m.cache = c
+		m.mu.Unlock()
+	}
+
+	yearSet := make(map[int]struct{})
+	for y := range c.synced.ByYear {
+		yearSet[y] = struct{}{}
+	}
+	for y := range c.queued.ByYear {
+		yearSet[y] = struct{}{}
+	}
+	for y := range c.pending.ByYear {
+		yearSet[y] = struct{}{}
+	}
+	years := make([]int, 0, len(yearSet))
+	for y := range yearSet {
+		years = append(years, y)
+	}
+	sort.Ints(years)
+	yearly := make([]YearTelemetry, 0, len(years))
+	for _, y := range years {
+		yearly = append(yearly, YearTelemetry{
+			Year:    y,
+			Synced:  c.synced.ByYear[y],
+			Queued:  c.queued.ByYear[y],
+			Pending: c.pending.ByYear[y],
+		})
+	}
+
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	curBatch, err := m.loadActiveBatchLocked()
+	if err != nil {
+		return nil, err
+	}
+	batches, err := m.loadBatchSummariesLocked(25)
+	if err != nil {
+		return nil, err
+	}
+	daily, err := m.loadDailyThroughputLocked(14)
+	if err != nil {
+		return nil, err
+	}
+	events, err := m.loadRecentEventsLocked(25)
+	if err != nil {
+		return nil, err
+	}
+
+	return &StatusSnapshot{
+		UserSlug:          m.slug,
+		UserName:          m.displayName,
+		ImmichExternalURL: m.cfg.Immich.ExternalURL,
+		QueuedCount:       c.queued.Total,
+		SyncedCount:       c.synced.Total,
+		PendingCount:      c.pending.Total,
+		SkippedCount:      c.skipped,
+		SyncedBytes:       c.synced.Bytes,
+		QueuedBytes:       c.queued.Bytes,
+		PendingBytes:      c.pending.Bytes,
+		LimitMode:         m.limits.Mode,
+		MaxBatchGB:        m.limits.MaxBatchGB,
+		MaxBatchCount:     m.limits.MaxBatchCount,
+		WebDAVPrefix:      m.cfg.WebDAV.Prefix,
+		WebDAVEnabled:     webdavOn,
+		MetricsEnabled:    metricsOn,
+		StatsCachedAt:     c.fetchedAt,
+		Media: MediaTelemetry{
+			ImagesSynced:  c.synced.Images,
+			ImagesPending: c.pending.Images + c.queued.Images,
+			VideosSynced:  c.synced.Videos,
+			VideosPending: c.pending.Videos + c.queued.Videos,
+		},
+		Yearly:       yearly,
+		Daily:        daily,
+		Live:         m.meter.Snapshot(window, m.db),
+		Autopilot:    m.autopilot,
+		CurrentBatch: curBatch,
+		Batches:      batches,
+		RecentEvents: events,
+	}, nil
+}
+
+func (m *RelayManager) UpdateLimits(mode string, maxGB int64, maxCount int) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if mode != "size" && mode != "count" && mode != "both" {
+		mode = "size"
+	}
+	if maxGB < 1 {
+		maxGB = 1
+	}
+	if maxCount < 10 {
+		maxCount = 10
+	}
+	lim := RelayLimits{Mode: mode, MaxBatchGB: maxGB, MaxBatchCount: maxCount}
+	if err := saveRelayLimits(m.db, m.slug, lim); err != nil {
+		return err
+	}
+	m.limits = lim
+	insertAudit(m.db, m.slug, "LIMITS_UPDATED", "manual", 0, "", fmt.Sprintf("mode=%s max_gb=%d max_count=%d", mode, maxGB, maxCount))
+	return nil
+}
+
+func (m *RelayManager) loadActiveBatchLocked() (*BatchLease, error) {
+	var seq int64
+	var status, actor, createdAt string
+	err := m.db.QueryRow(`SELECT seq, status, actor, created_at FROM batches WHERE user_slug = ? AND status = 'ACTIVE' ORDER BY seq DESC LIMIT 1`, m.slug).
+		Scan(&seq, &status, &actor, &createdAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	items, err := m.queryBatchItemsLocked(seq)
+	if err != nil {
+		return nil, err
+	}
+	return &BatchLease{
+		BatchSeq:  seq,
+		Status:    status,
+		Actor:     actor,
+		CreatedAt: createdAt,
+		Items:     items,
+	}, nil
+}
+
+func (m *RelayManager) queryBatchItemsLocked(batchSeq int64) ([]RelayItem, error) {
+	rows, err := m.db.Query(`
+		SELECT row_id, batch_seq, asset_id, virtual_name, original_name, media_type,
+		       size_bytes, file_created_at, state, queued_at, pulled_at, freed_at, synced_at
+		FROM batch_items WHERE user_slug = ? AND batch_seq = ? ORDER BY row_id ASC`, m.slug, batchSeq)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	items := make([]RelayItem, 0)
+	for rows.Next() {
+		var it RelayItem
+		if err := rows.Scan(
+			&it.RowID, &it.BatchSeq, &it.ID, &it.VirtualName, &it.OriginalName,
+			&it.Type, &it.Size, &it.FileCreatedAt, &it.State,
+			&it.QueuedAt, &it.PulledAt, &it.FreedAt, &it.SyncedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, it)
+	}
+	return items, rows.Err()
+}
+
+func (m *RelayManager) loadBatchSummariesLocked(limit int) ([]BatchSummary, error) {
+	rows, err := m.db.Query(`
+		SELECT b.seq, b.status, b.actor, b.created_at, b.committed_at,
+		       COUNT(i.row_id),
+		       COALESCE(SUM(CASE WHEN i.state = 'SYNCED' THEN 1 ELSE 0 END), 0),
+		       COALESCE(SUM(i.size_bytes), 0)
+		FROM batches b
+		LEFT JOIN batch_items i ON i.batch_seq = b.seq
+		WHERE b.user_slug = ?
+		GROUP BY b.seq
+		ORDER BY b.seq DESC LIMIT ?`, m.slug, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]BatchSummary, 0)
+	for rows.Next() {
+		var s BatchSummary
+		if err := rows.Scan(&s.BatchSeq, &s.Status, &s.Actor, &s.CreatedAt, &s.CommittedAt, &s.TotalCount, &s.SyncedCount, &s.TotalBytes); err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
+func (m *RelayManager) loadDailyThroughputLocked(days int) ([]DailyThroughput, error) {
+	dayMap := make(map[string]DailyThroughput)
+	cutoff := time.Now().AddDate(0, 0, -(days - 1)).Format("2006-01-02")
+
+	rows, err := m.db.Query(`
+		SELECT substr(synced_at, 1, 10) AS d, COUNT(*), COALESCE(SUM(size_bytes), 0)
+		FROM batch_items
+		WHERE user_slug = ? AND state = 'SYNCED' AND synced_at != '' AND substr(synced_at, 1, 10) >= ?
+		GROUP BY d ORDER BY d ASC`, m.slug, cutoff)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var dt DailyThroughput
+		if err := rows.Scan(&dt.Date, &dt.Count, &dt.Bytes); err != nil {
+			return nil, err
+		}
+		dayMap[dt.Date] = dt
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	out := make([]DailyThroughput, 0, days)
+	for i := days - 1; i >= 0; i-- {
+		d := time.Now().AddDate(0, 0, -i).Format("2006-01-02")
+		if v, ok := dayMap[d]; ok {
+			out = append(out, v)
+		} else {
+			out = append(out, DailyThroughput{Date: d})
+		}
+	}
+	return out, nil
+}
+
+func (m *RelayManager) loadRecentEventsLocked(limit int) ([]AuditEvent, error) {
+	rows, err := m.db.Query(`SELECT id, created_at, action, actor, batch_seq, asset_id, detail FROM audit_events WHERE user_slug = ? ORDER BY id DESC LIMIT ?`, m.slug, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]AuditEvent, 0)
+	for rows.Next() {
+		var ev AuditEvent
+		if err := rows.Scan(&ev.ID, &ev.CreatedAt, &ev.Action, &ev.Actor, &ev.BatchSeq, &ev.AssetID, &ev.Detail); err != nil {
+			return nil, err
+		}
+		out = append(out, ev)
+	}
+	return out, rows.Err()
+}
+
+func (m *RelayManager) GetBatchItems(batchSeq int64) ([]RelayItem, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.queryBatchItemsLocked(batchSeq)
+}
+
+func (m *RelayManager) TraceAssets(query, stateFilter string, limit int) ([]RelayItem, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	q := "%" + strings.TrimSpace(query) + "%"
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if stateFilter != "" && stateFilter != "ALL" {
+		rows, err = m.db.Query(`
+			SELECT row_id, batch_seq, asset_id, virtual_name, original_name, media_type,
+			       size_bytes, file_created_at, state, queued_at, pulled_at, freed_at, synced_at
+			FROM batch_items
+			WHERE user_slug = ? AND state = ? AND (original_name LIKE ? OR asset_id LIKE ? OR virtual_name LIKE ?)
+			ORDER BY row_id DESC LIMIT ?`, m.slug, stateFilter, q, q, q, limit)
+	} else {
+		rows, err = m.db.Query(`
+			SELECT row_id, batch_seq, asset_id, virtual_name, original_name, media_type,
+			       size_bytes, file_created_at, state, queued_at, pulled_at, freed_at, synced_at
+			FROM batch_items
+			WHERE user_slug = ? AND (original_name LIKE ? OR asset_id LIKE ? OR virtual_name LIKE ?)
+			ORDER BY row_id DESC LIMIT ?`, m.slug, q, q, q, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	items := make([]RelayItem, 0)
+	for rows.Next() {
+		var it RelayItem
+		if err := rows.Scan(
+			&it.RowID, &it.BatchSeq, &it.ID, &it.VirtualName, &it.OriginalName,
+			&it.Type, &it.Size, &it.FileCreatedAt, &it.State,
+			&it.QueuedAt, &it.PulledAt, &it.FreedAt, &it.SyncedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, it)
+	}
+	return items, rows.Err()
+}
+
+func (m *RelayManager) NextBatch(ctx context.Context, actor string) (*BatchLease, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	cur, err := m.loadActiveBatchLocked()
+	if err != nil {
+		return nil, err
+	}
+	if cur != nil && len(cur.Items) > 0 {
+		return nil, errors.New("当前仍有未结束的批次，请先 Commit 或 Rollback")
+	}
+
+	mode := m.limits.Mode
+	maxBytes := m.limits.MaxBatchGB * 1024 * 1024 * 1024
+	maxCount := m.limits.MaxBatchCount
+	hitLimit := func(nextBytes int64, curCount int) bool {
+		switch mode {
+		case "size":
+			return nextBytes > maxBytes || curCount >= 50000
+		case "count":
+			return curCount >= maxCount
+		default: // both
+			return nextBytes > maxBytes || curCount >= maxCount
+		}
+	}
+
+	exclude := []string{m.queuedTag.ID, m.syncedTag.ID, m.skipTag.ID}
+
+	var items []RelayItem
+	var totalBytes int64
+	cursor := ""
+
+	for !hitLimit(totalBytes, len(items)) {
+		assets, nextCursor, err := m.immich.SearchPendingChunk(ctx, exclude, m.cfg.Relay.SinceDate, cursor, 500)
+		if err != nil {
+			return nil, err
+		}
+		if len(assets) == 0 {
+			break
+		}
+
+		for _, a := range assets {
+			if a.IsTrashed || a.IsOffline || a.OwnerID != m.user.ID {
+				continue
+			}
+			sz := a.ExifInfo.FileSizeInByte
+			if sz <= 0 {
+				if headSz, err := m.immich.HeadAssetOriginalSize(ctx, a.ID); err == nil {
+					sz = headSz
+				}
+			}
+			if len(items) > 0 && hitLimit(totalBytes+sz, len(items)) {
+				goto done
+			}
+			shortID := a.ID
+			if len(shortID) > 8 {
+				shortID = shortID[:8]
+			}
+			items = append(items, RelayItem{
+				ID:            a.ID,
+				VirtualName:   fmt.Sprintf("%s_%s", shortID, sanitizeName(a.OriginalFileName)),
+				OriginalName:  a.OriginalFileName,
+				Type:          a.Type,
+				Size:          sz,
+				FileCreatedAt: a.FileCreatedAt.Format(time.RFC3339),
+				State:         StateQueued,
+			})
+			totalBytes += sz
+		}
+		if nextCursor == "" {
+			break
+		}
+		cursor = nextCursor
+	}
+
+done:
+	if len(items) == 0 {
+		return nil, nil
+	}
+
+	ids := make([]string, len(items))
+	for i, it := range items {
+		ids[i] = it.ID
+	}
+	if err := m.immich.TagAssets(ctx, m.queuedTag.ID, ids); err != nil {
+		return nil, fmt.Errorf("打标 gphotos-queued 失败: %w", err)
+	}
+
+	ts := nowStr()
+	tx, err := m.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	res, err := tx.Exec(`INSERT INTO batches(user_slug, status, actor, created_at) VALUES(?, 'ACTIVE', ?, ?)`, m.slug, actor, ts)
+	if err != nil {
+		_ = tx.Rollback()
+		return nil, err
+	}
+	seq, err := res.LastInsertId()
+	if err != nil {
+		_ = tx.Rollback()
+		return nil, err
+	}
+
+	stmt, err := tx.Prepare(`
+		INSERT INTO batch_items(user_slug, batch_seq, asset_id, virtual_name, original_name, media_type, size_bytes, file_created_at, state, queued_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?)`)
+	if err != nil {
+		_ = tx.Rollback()
+		return nil, err
+	}
+	for i := range items {
+		items[i].BatchSeq = seq
+		items[i].QueuedAt = ts
+		if _, err := stmt.Exec(m.slug, seq, items[i].ID, items[i].VirtualName, items[i].OriginalName, items[i].Type, items[i].Size, items[i].FileCreatedAt, StateQueued, ts); err != nil {
+			stmt.Close()
+			_ = tx.Rollback()
+			return nil, err
+		}
+	}
+	stmt.Close()
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+
+	insertAudit(m.db, m.slug, "BATCH_CREATED", actor, seq, "", fmt.Sprintf("%d items, %d bytes (%s)", len(items), totalBytes, mode))
+	m.invalidateCacheLocked()
+	return m.loadActiveBatchLocked()
+}
+
+func (m *RelayManager) CommitBatch(ctx context.Context, onlyFreed bool, actor string) (int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	cur, err := m.loadActiveBatchLocked()
+	if err != nil || cur == nil {
+		return 0, err
+	}
+
+	var targetIDs []string
+	var remainCount int
+	for _, it := range cur.Items {
+		switch it.State {
+		case StateFreedOnPixel:
+			targetIDs = append(targetIDs, it.ID)
+		case StateQueued, StatePulled:
+			if !onlyFreed {
+				targetIDs = append(targetIDs, it.ID)
+			} else {
+				remainCount++
+			}
+		}
+	}
+
+	if len(targetIDs) == 0 {
+		return 0, nil
+	}
+
+	if err := m.immich.TagAssets(ctx, m.syncedTag.ID, targetIDs); err != nil {
+		return 0, fmt.Errorf("打标 gphotos-synced 失败: %w", err)
+	}
+	if err := m.immich.UntagAssets(ctx, m.queuedTag.ID, targetIDs); err != nil {
+		return 0, fmt.Errorf("移除 gphotos-queued 失败: %w", err)
+	}
+
+	ts := nowStr()
+	tx, err := m.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	stmt, err := tx.Prepare(`UPDATE batch_items SET state = ?, synced_at = ? WHERE user_slug = ? AND batch_seq = ? AND asset_id = ?`)
+	if err != nil {
+		_ = tx.Rollback()
+		return 0, err
+	}
+	for _, id := range targetIDs {
+		if _, err := stmt.Exec(StateSynced, ts, m.slug, cur.BatchSeq, id); err != nil {
+			stmt.Close()
+			_ = tx.Rollback()
+			return 0, err
+		}
+	}
+	stmt.Close()
+
+	action := "BATCH_COMMITTED"
+	if remainCount == 0 {
+		if _, err := tx.Exec(`UPDATE batches SET status = 'COMMITTED', committed_at = ? WHERE seq = ?`, ts, cur.BatchSeq); err != nil {
+			_ = tx.Rollback()
+			return 0, err
+		}
+	} else {
+		action = "BATCH_PARTIAL_COMMITTED"
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+
+	insertAudit(m.db, m.slug, action, actor, cur.BatchSeq, "", fmt.Sprintf("committed %d items (onlyFreed=%v)", len(targetIDs), onlyFreed))
+	m.invalidateCacheLocked()
+	return len(targetIDs), nil
+}
+
+func (m *RelayManager) RollbackBatch(ctx context.Context, actor string) (int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	cur, err := m.loadActiveBatchLocked()
+	if err != nil || cur == nil {
+		return 0, err
+	}
+
+	var rollbackIDs []string
+	for _, it := range cur.Items {
+		if it.State == StateQueued || it.State == StatePulled || it.State == StateFreedOnPixel {
+			rollbackIDs = append(rollbackIDs, it.ID)
+		}
+	}
+	if len(rollbackIDs) > 0 {
+		if err := m.immich.UntagAssets(ctx, m.queuedTag.ID, rollbackIDs); err != nil {
+			return 0, err
+		}
+	}
+
+	ts := nowStr()
+	if _, err := m.db.Exec(`UPDATE batch_items SET state = ? WHERE user_slug = ? AND batch_seq = ? AND state IN ('QUEUED','PULLED','FREED_ON_PIXEL')`, StateRolledBack, m.slug, cur.BatchSeq); err != nil {
+		return 0, err
+	}
+	if _, err := m.db.Exec(`UPDATE batches SET status = 'ROLLED_BACK', committed_at = ? WHERE seq = ?`, ts, cur.BatchSeq); err != nil {
+		return 0, err
+	}
+
+	insertAudit(m.db, m.slug, "BATCH_ROLLED_BACK", actor, cur.BatchSeq, "", fmt.Sprintf("rolled back %d items", len(rollbackIDs)))
+	m.invalidateCacheLocked()
+	return len(rollbackIDs), nil
+}
+
+func (m *RelayManager) RevertBatch(ctx context.Context, batchSeq int64, actor string) (int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	var status string
+	if err := m.db.QueryRow(`SELECT status FROM batches WHERE user_slug = ? AND seq = ?`, m.slug, batchSeq).Scan(&status); err != nil {
+		return 0, errors.New("未找到对应批次")
+	}
+	if status != "COMMITTED" && status != "ACTIVE" {
+		return 0, fmt.Errorf("批次当前状态为 %s，无法撤回", status)
+	}
+
+	rows, err := m.db.Query(`SELECT asset_id FROM batch_items WHERE user_slug = ? AND batch_seq = ? AND state = 'SYNCED'`, m.slug, batchSeq)
+	if err != nil {
+		return 0, err
+	}
+	var syncedIDs []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		syncedIDs = append(syncedIDs, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+
+	if len(syncedIDs) == 0 {
+		return 0, errors.New("该批次没有可撤回的已同步资产")
+	}
+
+	if err := m.immich.UntagAssets(ctx, m.syncedTag.ID, syncedIDs); err != nil {
+		return 0, fmt.Errorf("撤回移除 gphotos-synced 失败: %w", err)
+	}
+
+	if _, err := m.db.Exec(`UPDATE batch_items SET state = ?, synced_at = '' WHERE user_slug = ? AND batch_seq = ? AND state = 'SYNCED'`, StateReverted, m.slug, batchSeq); err != nil {
+		return 0, err
+	}
+	if status == "COMMITTED" {
+		if _, err := m.db.Exec(`UPDATE batches SET status = 'REVERTED' WHERE seq = ?`, batchSeq); err != nil {
+			return 0, err
+		}
+	}
+
+	insertAudit(m.db, m.slug, "BATCH_REVERTED", actor, batchSeq, "", fmt.Sprintf("reverted %d synced items back to pending", len(syncedIDs)))
+	m.invalidateCacheLocked()
+	return len(syncedIDs), nil
+}
+
+func (m *RelayManager) SkipAsset(ctx context.Context, assetID, actor string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if err := m.immich.TagAssets(ctx, m.skipTag.ID, []string{assetID}); err != nil {
+		return err
+	}
+	_ = m.immich.UntagAssets(ctx, m.queuedTag.ID, []string{assetID})
+
+	cur, err := m.loadActiveBatchLocked()
+	if err != nil {
+		return err
+	}
+	if cur != nil {
+		if _, err := m.db.Exec(`UPDATE batch_items SET state = ? WHERE user_slug = ? AND batch_seq = ? AND asset_id = ?`, StateSkipped, m.slug, cur.BatchSeq, assetID); err != nil {
+			return err
+		}
+		var left int
+		_ = m.db.QueryRow(`SELECT COUNT(*) FROM batch_items WHERE batch_seq = ? AND state IN ('QUEUED','PULLED','FREED_ON_PIXEL')`, cur.BatchSeq).Scan(&left)
+		if left == 0 {
+			_, _ = m.db.Exec(`UPDATE batches SET status = 'COMMITTED', committed_at = ? WHERE seq = ?`, nowStr(), cur.BatchSeq)
+		}
+		insertAudit(m.db, m.slug, "ASSET_SKIPPED", actor, cur.BatchSeq, assetID, "marked gphotos-skip")
+	}
+	m.invalidateCacheLocked()
+	return nil
+}
+
+func (m *RelayManager) UnskipAsset(ctx context.Context, assetID, actor string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if err := m.immich.UntagAssets(ctx, m.skipTag.ID, []string{assetID}); err != nil {
+		return err
+	}
+	_, _ = m.db.Exec(`UPDATE batch_items SET state = ? WHERE user_slug = ? AND asset_id = ? AND state = ?`, StateUnskipped, m.slug, assetID, StateSkipped)
+	insertAudit(m.db, m.slug, "ASSET_UNSKIPPED", actor, 0, assetID, "removed gphotos-skip")
+	m.invalidateCacheLocked()
+	return nil
+}
+
+func (m *RelayManager) ListActiveDAVItems() []RelayItem {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	cur, err := m.loadActiveBatchLocked()
+	if err != nil || cur == nil {
+		return nil
+	}
+	out := make([]RelayItem, 0)
+	for _, it := range cur.Items {
+		if it.State == StateQueued || it.State == StatePulled {
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
+func (m *RelayManager) FindActiveDAVItem(name string) (RelayItem, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	cur, err := m.loadActiveBatchLocked()
+	if err != nil || cur == nil {
+		return RelayItem{}, false
+	}
+	for _, it := range cur.Items {
+		if it.VirtualName == name && (it.State == StateQueued || it.State == StatePulled) {
+			return it, true
+		}
+	}
+	return RelayItem{}, false
+}
+
+func (m *RelayManager) MarkPulled(batchSeq int64, assetID string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	_, _ = m.db.Exec(
+		`UPDATE batch_items SET state = ?, pulled_at = ? WHERE user_slug = ? AND batch_seq = ? AND asset_id = ? AND state = ?`,
+		StatePulled, nowStr(), m.slug, batchSeq, assetID, StateQueued,
+	)
+}
+
+func (m *RelayManager) MarkFreedByDAVName(name string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	cur, err := m.loadActiveBatchLocked()
+	if err != nil || cur == nil {
+		return os.ErrNotExist
+	}
+	for _, it := range cur.Items {
+		if it.VirtualName == name {
+			if it.State != StatePulled && it.State != StateFreedOnPixel {
+				return os.ErrPermission
+			}
+			if it.State == StatePulled {
+				if _, err := m.db.Exec(
+					`UPDATE batch_items SET state = ?, freed_at = ? WHERE user_slug = ? AND batch_seq = ? AND asset_id = ?`,
+					StateFreedOnPixel, nowStr(), m.slug, cur.BatchSeq, it.ID,
+				); err != nil {
+					return err
+				}
+				insertAudit(m.db, m.slug, "ASSET_FREED", "webdav", cur.BatchSeq, it.ID, it.OriginalName)
+			}
+			return nil
+		}
+	}
+	return os.ErrNotExist
+}
+
+func (m *RelayManager) UpdateAutopilot(cfg AutopilotConfig) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if cfg.IntervalMinutes < 5 {
+		cfg.IntervalMinutes = 5
+	}
+	cfg.WindowStartHour = max(0, min(23, cfg.WindowStartHour))
+	cfg.WindowEndHour = max(0, min(23, cfg.WindowEndHour))
+	cfg.LastRunAt = m.autopilot.LastRunAt
+	cfg.LastResult = m.autopilot.LastResult
+
+	if err := saveAutopilotConfig(m.db, m.slug, cfg); err != nil {
+		return err
+	}
+	m.autopilot = cfg
+	insertAudit(m.db, m.slug, "AUTOPILOT_UPDATED", "manual", 0, "", fmt.Sprintf("enabled=%v every=%dm window=%02d-%02d", cfg.Enabled, cfg.IntervalMinutes, cfg.WindowStartHour, cfg.WindowEndHour))
+	return nil
+}
+
+func (m *RelayManager) RunAutopilotCycle(ctx context.Context, force bool) (string, error) {
+	m.mu.RLock()
+	ap := m.autopilot
+	m.mu.RUnlock()
+
+	if !force {
+		if !ap.Enabled {
+			return "disabled", nil
+		}
+		if !inHourWindow(time.Now().Hour(), ap.WindowStartHour, ap.WindowEndHour) {
+			return "outside window", nil
+		}
+		if ap.LastRunAt != "" {
+			if last, err := time.Parse(time.RFC3339, ap.LastRunAt); err == nil {
+				if time.Since(last) < time.Duration(ap.IntervalMinutes)*time.Minute {
+					return "cooldown", nil
+				}
+			}
+		}
+	}
+
+	var msgs []string
+	if ap.AutoCommitFreed {
+		if n, err := m.CommitBatch(ctx, true, "autopilot"); err != nil {
+			m.recordAutopilotRun("commit err: " + err.Error())
+			m.notifyWebhook("autopilot_error", err.Error())
+			return "", err
+		} else if n > 0 {
+			msgs = append(msgs, fmt.Sprintf("自动提交已释放 %d 项", n))
+		}
+	}
+
+	if ap.AutoNextBatch {
+		m.mu.RLock()
+		cur, _ := m.loadActiveBatchLocked()
+		m.mu.RUnlock()
+		if cur == nil {
+			b, err := m.NextBatch(ctx, "autopilot")
+			if err != nil {
+				m.recordAutopilotRun("next batch err: " + err.Error())
+				m.notifyWebhook("autopilot_error", err.Error())
+				return "", err
+			}
+			if b != nil {
+				msgs = append(msgs, fmt.Sprintf("自动锁定 Batch #%d (%d 项)", b.BatchSeq, len(b.Items)))
+			} else {
+				msgs = append(msgs, "无新增待同步资产")
+			}
+		}
+	}
+
+	summary := "巡航检查完成 (无变更)"
+	if len(msgs) > 0 {
+		summary = strings.Join(msgs, "; ")
+		m.notifyWebhook("autopilot_sync", summary)
+	}
+	m.recordAutopilotRun(summary)
+	return summary, nil
+}
+
+func (m *RelayManager) recordAutopilotRun(res string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.autopilot.LastRunAt = nowStr()
+	m.autopilot.LastResult = res
+	_ = saveAutopilotConfig(m.db, m.slug, m.autopilot)
+}
+
+func (m *RelayManager) notifyWebhook(event, message string) {
+	if m.cfg.Notify.WebhookURL == "" {
+		return
+	}
+	payload, _ := json.Marshal(map[string]string{
+		"event":   event,
+		"user":    m.displayName,
+		"message": message,
+		"time":    nowStr(),
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, m.cfg.Notify.WebhookURL, bytes.NewReader(payload))
+	if err != nil {
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err == nil {
+		resp.Body.Close()
+	}
+}
+
+func inHourWindow(now, start, end int) bool {
+	if start == end {
+		return true
+	}
+	if start < end {
+		return now >= start && now < end
+	}
+	return now >= start || now < end
+}
+
+func sanitizeName(name string) string {
+	name = filepath.Base(strings.ReplaceAll(name, "\\", "/"))
+	name = strings.ReplaceAll(name, "/", "_")
+	if name == "" || name == "." || name == ".." {
+		return "asset.bin"
+	}
+	return name
+}
