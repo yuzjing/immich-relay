@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"fmt"
 	"io"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -13,21 +14,28 @@ type BandwidthMeter struct {
 	mu             sync.Mutex
 	secBuckets     [60]int64
 	secBucketTS    [60]int64
-	qtrBuckets     [60]int64 // 15s 桶 * 60 = 15 分钟
+	qtrBuckets     [60]int64
 	qtrBucketTS    [60]int64
 	pendingDBBytes atomic.Int64
 	totalBytes     atomic.Int64
 	activeStreams  atomic.Int64
 }
 
+type SpeedPoint struct {
+	Label string  `json:"label"`
+	MBps  float64 `json:"mbps"`
+	Bytes int64   `json:"bytes"`
+}
+
 type LiveMetrics struct {
-	Window        string    `json:"window"` // 60s | 15m | 24h
-	CurrentMBps   float64   `json:"current_mbps"`
-	PeakMBps      float64   `json:"peak_mbps"`
-	WindowTotal   int64     `json:"window_total_bytes"`
-	ActiveStreams int64     `json:"active_streams"`
-	TotalStreamed int64     `json:"total_streamed_bytes"`
-	SeriesMBps    []float64 `json:"series_mbps"`
+	Window        string       `json:"window"`
+	CustomMinutes int          `json:"custom_minutes"`
+	CurrentMBps   float64      `json:"current_mbps"`
+	PeakMBps      float64      `json:"peak_mbps"`
+	WindowTotal   int64        `json:"window_total_bytes"`
+	ActiveStreams int64        `json:"active_streams"`
+	TotalStreamed int64        `json:"total_streamed_bytes"`
+	Series        []SpeedPoint `json:"series"`
 }
 
 func NewBandwidthMeter() *BandwidthMeter {
@@ -69,7 +77,8 @@ func (b *BandwidthMeter) FlushToDB(db *sql.DB) {
 	if delta <= 0 || db == nil {
 		return
 	}
-	bucketTS := time.Now().Truncate(30 * time.Minute).Unix()
+	// 按 1 分钟粒度落盘，空转分钟不写库
+	bucketTS := time.Now().Truncate(time.Minute).Unix()
 	_, _ = db.Exec(
 		`INSERT INTO transfer_buckets(bucket_ts, bytes) VALUES(?, ?) ON CONFLICT(bucket_ts) DO UPDATE SET bytes = bytes + excluded.bytes`,
 		bucketTS, delta,
@@ -78,32 +87,41 @@ func (b *BandwidthMeter) FlushToDB(db *sql.DB) {
 	_, _ = db.Exec(`DELETE FROM transfer_buckets WHERE bucket_ts < ?`, cutoff)
 }
 
-func (b *BandwidthMeter) Snapshot(window string, db *sql.DB) LiveMetrics {
-	if window != "15m" && window != "24h" {
+func (b *BandwidthMeter) Snapshot(window string, customMin int, db *sql.DB) LiveMetrics {
+	switch window {
+	case "60s", "15m", "1h", "6h", "24h", "7d", "custom":
+	default:
 		window = "60s"
 	}
+	if customMin < 5 {
+		customMin = 5
+	}
+	if customMin > 10080 {
+		customMin = 10080
+	}
 
-	now := time.Now().Unix()
+	now := time.Now()
+	nowUnix := now.Unix()
 	var recent3s int64
 
 	b.mu.Lock()
 	for i := 0; i < 3; i++ {
-		tSec := now - int64(i)
+		tSec := nowUnix - int64(i)
 		idx := int(tSec % 60)
 		if b.secBucketTS[idx] == tSec {
 			recent3s += b.secBuckets[idx]
 		}
 	}
 
-	var series []float64
+	var series []SpeedPoint
 	var peakMBps float64
 	var winTotal int64
 
 	switch window {
 	case "60s":
-		series = make([]float64, 60)
-		for i := 0; i < 60; i++ {
-			tSec := now - int64(59-i)
+		series = make([]SpeedPoint, 60)
+		for i := range 60 {
+			tSec := nowUnix - int64(59-i)
 			idx := int(tSec % 60)
 			var v int64
 			if b.secBucketTS[idx] == tSec {
@@ -111,14 +129,18 @@ func (b *BandwidthMeter) Snapshot(window string, db *sql.DB) LiveMetrics {
 			}
 			winTotal += v
 			mbps := float64(v) / (1024 * 1024)
-			series[i] = mbps
+			series[i] = SpeedPoint{
+				Label: time.Unix(tSec, 0).Format("15:04:05"),
+				MBps:  mbps,
+				Bytes: v,
+			}
 			if mbps > peakMBps {
 				peakMBps = mbps
 			}
 		}
 	case "15m":
-		series = make([]float64, 60)
-		curQ := now / 15
+		series = make([]SpeedPoint, 60)
+		curQ := nowUnix / 15
 		for i := 0; i < 60; i++ {
 			tQ := curQ - int64(59-i)
 			idx := int(tQ % 60)
@@ -128,7 +150,11 @@ func (b *BandwidthMeter) Snapshot(window string, db *sql.DB) LiveMetrics {
 			}
 			winTotal += v
 			mbps := float64(v) / 15.0 / (1024 * 1024)
-			series[i] = mbps
+			series[i] = SpeedPoint{
+				Label: time.Unix(tQ*15, 0).Format("15:04:05"),
+				MBps:  mbps,
+				Bytes: v,
+			}
 			if mbps > peakMBps {
 				peakMBps = mbps
 			}
@@ -136,34 +162,64 @@ func (b *BandwidthMeter) Snapshot(window string, db *sql.DB) LiveMetrics {
 	}
 	b.mu.Unlock()
 
-	if window == "24h" {
-		series = make([]float64, 48)
-		endBucket := time.Now().Truncate(30 * time.Minute)
-		startTS := endBucket.Add(-47 * 30 * time.Minute).Unix()
-		bucketMap := make(map[int64]int64)
+	if window != "60s" && window != "15m" {
+		var totalMinutes int
+		var stepMinutes int
+		timeFmt := "15:04"
+		switch window {
+		case "1h":
+			totalMinutes, stepMinutes = 60, 1
+		case "6h":
+			totalMinutes, stepMinutes = 360, 5
+		case "24h":
+			totalMinutes, stepMinutes = 1440, 30
+		case "7d":
+			totalMinutes, stepMinutes, timeFmt = 10080, 180, "01-02 15:04"
+		case "custom":
+			totalMinutes = customMin
+			stepMinutes = max(1, totalMinutes/60)
+			if totalMinutes > 1440 {
+				timeFmt = "01-02 15:04"
+			}
+		}
+
+		slots := max(1, totalMinutes/stepMinutes)
+		stepSec := int64(stepMinutes) * 60
+		endBucket := now.Truncate(time.Minute)
+		startTS := endBucket.Unix() - int64(slots-1)*stepSec
+
+		slotBytes := make([]int64, slots)
 		if db != nil {
 			rows, err := db.Query(`SELECT bucket_ts, bytes FROM transfer_buckets WHERE bucket_ts >= ?`, startTS)
 			if err == nil {
 				for rows.Next() {
 					var ts, by int64
 					if rows.Scan(&ts, &by) == nil {
-						bucketMap[ts] = by
+						idx := int((ts - startTS) / stepSec)
+						if idx >= 0 && idx < slots {
+							slotBytes[idx] += by
+						}
 					}
 				}
 				_ = rows.Err()
 				rows.Close()
 			}
 		}
-		// 加上内存还没落盘的增量
-		curTS := endBucket.Unix()
-		bucketMap[curTS] += b.pendingDBBytes.Load()
+		// 合并内存尚未落盘的数据
+		if curIdx := int((endBucket.Unix() - startTS) / stepSec); curIdx >= 0 && curIdx < slots {
+			slotBytes[curIdx] += b.pendingDBBytes.Load()
+		}
 
-		for i := 0; i < 48; i++ {
-			ts := startTS + int64(i)*1800
-			v := bucketMap[ts]
+		series = make([]SpeedPoint, slots)
+		for i := 0; i < slots; i++ {
+			v := slotBytes[i]
 			winTotal += v
-			mbps := float64(v) / 1800.0 / (1024 * 1024)
-			series[i] = mbps
+			mbps := float64(v) / float64(stepSec) / (1024 * 1024)
+			series[i] = SpeedPoint{
+				Label: time.Unix(startTS+int64(i)*stepSec, 0).Format(timeFmt),
+				MBps:  mbps,
+				Bytes: v,
+			}
 			if mbps > peakMBps {
 				peakMBps = mbps
 			}
@@ -172,18 +228,26 @@ func (b *BandwidthMeter) Snapshot(window string, db *sql.DB) LiveMetrics {
 
 	return LiveMetrics{
 		Window:        window,
+		CustomMinutes: customMin,
 		CurrentMBps:   float64(recent3s) / 3.0 / (1024 * 1024),
 		PeakMBps:      peakMBps,
 		WindowTotal:   winTotal,
 		ActiveStreams: max(0, b.activeStreams.Load()),
 		TotalStreamed: b.totalBytes.Load(),
-		SeriesMBps:    series,
+		Series:        series,
 	}
 }
 
-// WritePrometheus 仅读取内存原子计数与已缓存快照，0 Immich 请求
+func ParseCustomMinutes(s string) int {
+	n, err := strconv.Atoi(s)
+	if err != nil || n <= 0 {
+		return 180
+	}
+	return n
+}
+
 func (b *BandwidthMeter) WritePrometheus(w io.Writer, managers []*RelayManager, webdavOn bool) {
-	live := b.Snapshot("60s", nil)
+	live := b.Snapshot("60s", 60, nil)
 	webdavFlag := 0
 	if webdavOn {
 		webdavFlag = 1

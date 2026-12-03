@@ -1,7 +1,6 @@
-
 <script lang="ts">
   type ThemeMode = 'auto' | 'dark' | 'light';
-  type LiveWindow = '60s' | '15m' | '24h';
+  type LiveWindow = '60s' | '15m' | '1h' | '6h' | '24h' | '7d' | 'custom';
   type LimitMode = 'size' | 'count' | 'both';
   type LivePhotoMode = 'skip_live' | 'still_only' | 'pair';
 
@@ -10,14 +9,21 @@
     display_name: string;
   }
 
+  interface SpeedPoint {
+    label: string;
+    mbps: number;
+    bytes: number;
+  }
+
   interface LiveMetrics {
     window: LiveWindow;
+    custom_minutes: number;
     current_mbps: number;
     peak_mbps: number;
     window_total_bytes: number;
     active_streams: number;
     total_streamed_bytes: number;
-    series_mbps: number[];
+    series: SpeedPoint[];
   }
 
   interface MemberOverview {
@@ -41,7 +47,6 @@
     pending_bytes: number;
     live: LiveMetrics;
     members: MemberOverview[];
-    daily: DailyThroughput[];
   }
 
   interface RelayItem {
@@ -99,12 +104,6 @@
     pending: number;
   }
 
-  interface DailyThroughput {
-    date: string;
-    count: number;
-    bytes: number;
-  }
-
   interface MediaTelemetry {
     images_synced: number;
     images_pending: number;
@@ -130,6 +129,7 @@
     queued_count: number;
     synced_count: number;
     pending_count: number;
+    synced_live_count: number;
     live_pending_count: number;
     locked_pending_count: number;
     skipped_count: number;
@@ -147,7 +147,6 @@
     stats_cached_at: string;
     media: MediaTelemetry;
     yearly: YearTelemetry[];
-    daily: DailyThroughput[];
     live: LiveMetrics;
     autopilot: AutopilotConfig;
     current_batch: BatchLease | null;
@@ -163,14 +162,16 @@
   let status = $state<StatusSnapshot | null>(null);
 
   let liveWindow = $state<LiveWindow>('60s');
+  let customMinutes = $state(180);
   let live = $state<LiveMetrics>({
     window: '60s',
+    custom_minutes: 180,
     current_mbps: 0,
     peak_mbps: 0,
     window_total_bytes: 0,
     active_streams: 0,
     total_streamed_bytes: 0,
-    series_mbps: Array(60).fill(0)
+    series: []
   });
 
   let busy = $state(false);
@@ -183,8 +184,13 @@
     (typeof localStorage !== 'undefined' && (localStorage.getItem('relay_theme') as ThemeMode)) || 'auto'
   );
   let hoverYear = $state<YearTelemetry | null>(null);
-  let hoverDay = $state<DailyThroughput | null>(null);
+  let yearLogScale = $state(false);
+  let hoverSpeedIdx = $state<number | null>(null);
+  let hoverBatch = $state<BatchSummary | null>(null);
 
+  let previewExpanded = $state(
+    typeof localStorage !== 'undefined' ? localStorage.getItem('relay_preview_open') !== '0' : true
+  );
   let batchFilter = $state<'ALL' | 'QUEUED' | 'PULLED' | 'FREED_ON_PIXEL' | 'VIDEO' | 'LIVE'>('ALL');
   let batchPage = $state(0);
   const PAGE_SIZE = 40;
@@ -221,6 +227,9 @@
   const activeItems = $derived(
     batchItems.filter((i) => i.state === 'QUEUED' || i.state === 'PULLED' || i.state === 'FREED_ON_PIXEL')
   );
+  const activeImages = $derived(activeItems.filter((i) => i.type !== 'VIDEO').length);
+  const activeVideos = $derived(activeItems.filter((i) => i.type === 'VIDEO').length);
+  const activeLive = $derived(activeItems.filter((i) => i.is_live).length);
   const pulledCount = $derived(activeItems.filter((i) => i.state === 'PULLED').length);
   const freedCount = $derived(activeItems.filter((i) => i.state === 'FREED_ON_PIXEL').length);
 
@@ -243,18 +252,27 @@
   const totalPages = $derived(Math.max(1, Math.ceil(filteredBatchItems.length / PAGE_SIZE)));
   const pagedItems = $derived(filteredBatchItems.slice(batchPage * PAGE_SIZE, (batchPage + 1) * PAGE_SIZE));
 
-  const donutSegs = $derived.by(() => {
+  // 四色 Donut + 双维度百分比 (按数量 vs 按体积)
+  const coverageStats = $derived.by(() => {
     const s = status?.synced_count ?? 0;
     const q = status?.queued_count ?? 0;
     const p = status?.pending_count ?? 0;
     const k = status?.skipped_count ?? 0;
     const total = Math.max(1, s + q + p + k);
+
+    const sb = status?.synced_bytes ?? 0;
+    const qb = status?.queued_bytes ?? 0;
+    const pb = status?.pending_bytes ?? 0;
+    const totalBytes = Math.max(1, sb + qb + pb);
+
     const pS = (s / total) * 100;
     const pQ = (q / total) * 100;
     const pP = (p / total) * 100;
     const pK = (k / total) * 100;
     return {
-      pct: ((s / Math.max(1, s + q + p)) * 100).toFixed(1),
+      countPct: ((s / Math.max(1, s + q + p)) * 100).toFixed(1),
+      bytesPct: ((sb / totalBytes) * 100).toFixed(1),
+      totalBytes: sb + qb + pb,
       segs: [
         { len: pS, off: 25, color: 'var(--green)' },
         { len: pQ, off: 25 - pS, color: 'var(--peach)' },
@@ -264,41 +282,55 @@
     };
   });
 
-  const maxYearTotal = $derived(
-    Math.max(1, ...(status?.yearly ?? []).map((y) => y.synced + y.queued + y.pending))
-  );
+  // 年份统计（支持 线性 / 对数Log10 切换）
+  const yearlyStats = $derived.by(() => {
+    const list = status?.yearly ?? [];
+    const maxRaw = Math.max(1, ...list.map((y) => y.synced + y.queued + y.pending));
+    const maxLog = Math.max(1, Math.log10(maxRaw + 1));
+    const compactLabel = list.length > 16;
 
-  const dailyChart = $derived.by(() => {
-    const list = status?.daily ?? [];
-    const maxCnt = Math.max(1, ...list.map((d) => d.count));
-    const maxByt = Math.max(1, ...list.map((d) => d.bytes));
-    const w = 360;
-    const h = 92;
-    const step = list.length > 1 ? w / (list.length - 1) : w;
-    const pts = list.map((d, idx) => {
-      const x = idx * step;
-      const y = h - (d.bytes / maxByt) * (h - 14) - 6;
-      return `${x.toFixed(1)},${y.toFixed(1)}`;
+    const bars = list.map((y) => {
+      const tot = y.synced + y.queued + y.pending;
+      let totalHeightPct = (tot / maxRaw) * 100;
+      if (yearLogScale && tot > 0) {
+        totalHeightPct = (Math.log10(tot + 1) / maxLog) * 100;
+      }
+      const safeTot = Math.max(1, tot);
+      return {
+        raw: y,
+        label: compactLabel ? `'${String(y.year).slice(-2)}` : String(y.year),
+        hSync: (y.synced / safeTot) * totalHeightPct,
+        hQueue: (y.queued / safeTot) * totalHeightPct,
+        hPend: (y.pending / safeTot) * totalHeightPct
+      };
     });
-    return { list, maxCnt, line: pts.join(' ') };
+    return { maxRaw, bars };
   });
 
-  const speedPath = $derived.by(() => {
-    const arr = live.series_mbps ?? [];
-    const realPeak = arr.length > 0 ? Math.max(...arr) : 0;
+  // 历史批次对比柱状图（替代无意义的 14 天空线）
+  const recentBatchBars = $derived.by(() => {
+    const list = [...(status?.batches ?? [])].slice(0, 14).reverse();
+    const maxBytes = Math.max(1, ...list.map((b) => b.total_bytes));
+    return { list, maxBytes };
+  });
+
+  // WebDAV 交互式速率图 (Grafana/Beszel 十字准线 + 悬停点)
+  const speedChart = $derived.by(() => {
+    const arr = live.series ?? [];
+    const realPeak = arr.length > 0 ? Math.max(...arr.map((p) => p.mbps)) : 0;
     const scaleMax = Math.max(0.1, realPeak);
     const w = 360;
-    const h = 68;
+    const h = 84;
     const step = arr.length > 1 ? w / (arr.length - 1) : w;
-    const pts = arr.map((v, idx) => {
-      const x = idx * step;
-      const y = h - (v / scaleMax) * (h - 10) - 4;
-      return `${x.toFixed(1)},${y.toFixed(1)}`;
-    });
-    return {
-      line: pts.join(' '),
-      area: `0,${h} ${pts.join(' ')} ${w},${h}`
-    };
+    const coords = arr.map((pt, idx) => ({
+      x: idx * step,
+      y: h - (pt.mbps / scaleMax) * (h - 12) - 6,
+      pt
+    }));
+    const line = coords.map((c) => `${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(' ');
+    const area = coords.length > 0 ? `0,${h} ${line} ${w},${h}` : '';
+    const hovered = hoverSpeedIdx !== null && coords[hoverSpeedIdx] ? coords[hoverSpeedIdx] : null;
+    return { coords, line, area, hovered };
   });
 
   const policyDirty = $derived.by(() => {
@@ -367,6 +399,13 @@
     if (typeof localStorage !== 'undefined') localStorage.setItem('relay_theme', m);
   }
 
+  function togglePreview() {
+    previewExpanded = !previewExpanded;
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem('relay_preview_open', previewExpanded ? '1' : '0');
+    }
+  }
+
   function toggleMultiUser() {
     multiUserMode = !multiUserMode;
     if (typeof localStorage !== 'undefined') {
@@ -403,7 +442,7 @@
 
   async function fetchLiveMetrics() {
     try {
-      const res = await fetch(`/api/metrics/live?window=${liveWindow}`);
+      const res = await fetch(`/api/metrics/live?window=${liveWindow}&minutes=${customMinutes}`);
       if (res.ok) live = await res.json();
     } catch {
       // ignore
@@ -412,6 +451,7 @@
 
   async function switchLiveWindow(w: LiveWindow) {
     liveWindow = w;
+    hoverSpeedIdx = null;
     await fetchLiveMetrics();
   }
 
@@ -452,7 +492,9 @@
   async function refresh(force = false) {
     errorMsg = '';
     try {
-      const base = force ? `/api/status?refresh=1&window=${liveWindow}` : `/api/status?window=${liveWindow}`;
+      const base = force
+        ? `/api/status?refresh=1&window=${liveWindow}&minutes=${customMinutes}`
+        : `/api/status?window=${liveWindow}&minutes=${customMinutes}`;
       const res = await fetch(withUser(base));
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || '加载失败');
@@ -644,122 +686,212 @@
         </div>
       {/if}
 
-      <!-- 1. 四彩 KPI -->
+      <!-- 1. 四维全对齐 KPI 卡片 (每张右上角都有体积胶囊 + 底部统一图/视 + 异常微标按需出现) -->
       <section class="kpi-grid">
-        <div class="panel kpi donut-kpi">
-          <svg viewBox="0 0 42 42" class="donut-svg">
-            <circle cx="21" cy="21" r="15.915" fill="transparent" stroke="var(--well)" stroke-width="5" />
-            {#each donutSegs.segs as seg}
-              {#if seg.len > 0}
-                <circle
-                  cx="21"
-                  cy="21"
-                  r="15.915"
-                  fill="transparent"
-                  stroke={seg.color}
-                  stroke-width="5"
-                  stroke-dasharray={`${seg.len} ${100 - seg.len}`}
-                  stroke-dashoffset={seg.off}
-                />
-              {/if}
-            {/each}
-          </svg>
-          <div>
-            <div class="kpi-label">SYNC COVERAGE</div>
-            <div class="kpi-val mauve">{donutSegs.pct}%</div>
-            <div class="kpi-sub">已传 {fmtBytes(status.synced_bytes)}</div>
+        <div class="panel kpi">
+          <div class="kpi-top">
+            <span class="kpi-label">COVERAGE</span>
+            <span class="kpi-pill mono">体积 {coverageStats.bytesPct}%</span>
+          </div>
+          <div class="donut-row">
+            <svg viewBox="0 0 42 42" class="donut-svg">
+              <circle cx="21" cy="21" r="15.915" fill="transparent" stroke="var(--well)" stroke-width="5" />
+              {#each coverageStats.segs as seg}
+                {#if seg.len > 0}
+                  <circle
+                    cx="21"
+                    cy="21"
+                    r="15.915"
+                    fill="transparent"
+                    stroke={seg.color}
+                    stroke-width="5"
+                    stroke-dasharray={`${seg.len} ${100 - seg.len}`}
+                    stroke-dashoffset={seg.off}
+                  />
+                {/if}
+              {/each}
+            </svg>
+            <div>
+              <div class="kpi-val mauve">{coverageStats.countPct}%</div>
+              <div class="kpi-sub mono">全库 {fmtBytes(coverageStats.totalBytes)}</div>
+            </div>
           </div>
         </div>
 
         <div class="panel kpi">
-          <div class="kpi-label">SYNCED (GOOGLE)</div>
+          <div class="kpi-top">
+            <span class="kpi-label">SYNCED (GOOGLE)</span>
+            <span class="kpi-pill mono green-pill">{fmtBytes(status.synced_bytes)}</span>
+          </div>
           <div class="kpi-val green">{status.synced_count.toLocaleString()}</div>
-          <div class="kpi-sub">图 {status.media.images_synced} · 视 {status.media.videos_synced}</div>
+          <div class="kpi-foot mono">
+            <span>图 {status.media.images_synced.toLocaleString()} · 视 {status.media.videos_synced.toLocaleString()}</span>
+            {#if status.synced_live_count > 0}<span class="micro-pill live-pill">实况 {status.synced_live_count}</span>{/if}
+          </div>
         </div>
 
         <div class="panel kpi">
-          <div class="kpi-label">ACTIVE QUEUE</div>
+          <div class="kpi-top">
+            <span class="kpi-label">ACTIVE QUEUE</span>
+            <span class="kpi-pill mono peach-pill">{fmtBytes(batchBytesTotal)}</span>
+          </div>
           <div class="kpi-val peach">{activeItems.length.toLocaleString()}</div>
-          <div class="kpi-sub">拉取 {pulledCount} · 释放 {freedCount} · {fmtBytes(batchBytesTotal)}</div>
+          <div class="kpi-foot mono">
+            <span>图 {activeImages} · 视 {activeVideos}</span>
+            {#if activeLive > 0}<span class="micro-pill live-pill">实况 {activeLive}</span>{/if}
+            {#if activeItems.length > 0}<span class="muted">拉{pulledCount}/释{freedCount}</span>{/if}
+          </div>
         </div>
 
         <div class="panel kpi">
-          <div class="kpi-label">PENDING BACKLOG</div>
+          <div class="kpi-top">
+            <span class="kpi-label">PENDING BACKLOG</span>
+            <span class="kpi-pill mono sky-pill">{fmtBytes(status.pending_bytes)}</span>
+          </div>
           <div class="kpi-val sky">{status.pending_count.toLocaleString()}</div>
-          <div class="kpi-sub">
-            {fmtBytes(status.pending_bytes)} · 实况 {status.live_pending_count} · 锁定 {status.locked_pending_count} · 跳过 {status.skipped_count}
+          <div class="kpi-foot mono">
+            <span>图 {status.media.images_pending.toLocaleString()} · 视 {status.media.videos_pending.toLocaleString()}</span>
+            {#if status.live_pending_count > 0}<span class="micro-pill live-pill">实况 {status.live_pending_count}</span>{/if}
+            {#if status.locked_pending_count > 0}<span class="micro-pill lock-pill">锁定 {status.locked_pending_count}</span>{/if}
+            {#if status.skipped_count > 0}<span class="micro-pill skip-pill">跳过 {status.skipped_count}</span>{/if}
           </div>
         </div>
       </section>
 
-      <!-- 2. 三栏全彩 Grafana 遥测图表 -->
+      <!-- 2. 三栏全彩实用图表 (交互式 WebDAV 速率 + 存储与批次体量 + 对数/线性年份图) -->
       <section class="charts-row">
+        <!-- 交互式 WebDAV 速率图表 (Beszel/Grafana 十字准线) -->
         <div class="panel chart-panel">
           <div class="panel-header fixed-head">
             <span class="panel-title">WEBDAV TRANSFER RATE</span>
             <div class="speed-ctrl">
               <span class="hover-readout mono teal">
-                当前 {live.current_mbps.toFixed(1)} MB/s · 峰值 {live.peak_mbps.toFixed(1)} MB/s · 窗口 {fmtBytes(live.window_total_bytes)}
+                {#if speedChart.hovered}
+                  [{speedChart.hovered.pt.label}] {speedChart.hovered.pt.mbps.toFixed(2)} MB/s · {fmtBytes(speedChart.hovered.pt.bytes)}
+                {:else}
+                  当前 {live.current_mbps.toFixed(1)} · 峰值 {live.peak_mbps.toFixed(1)} MB/s · 窗口 {fmtBytes(live.window_total_bytes)}
+                {/if}
               </span>
-              <div class="win-tabs">
-                {#each [['60s', '60s'], ['15m', '15m'], ['24h', '24h']] as [w, lbl]}
-                  <button class:active={liveWindow === w} onclick={() => switchLiveWindow(w as LiveWindow)}>{lbl}</button>
-                {/each}
-              </div>
             </div>
           </div>
+
+          <div class="win-bar">
+            <div class="win-tabs">
+              {#each [['60s', '60s'], ['15m', '15m'], ['1h', '1h'], ['6h', '6h'], ['24h', '24h'], ['7d', '7d'], ['custom', '自定义']] as [w, lbl]}
+                <button class:active={liveWindow === w} onclick={() => switchLiveWindow(w as LiveWindow)}>{lbl}</button>
+              {/each}
+            </div>
+            {#if liveWindow === 'custom'}
+              <div class="custom-win mono">
+                <input type="number" min="5" max="10080" bind:value={customMinutes} />
+                <span>分</span>
+                <button class="btn-mini" onclick={fetchLiveMetrics}>应用</button>
+              </div>
+            {/if}
+          </div>
+
           <div class="line-box">
-            <svg viewBox="0 0 360 72" preserveAspectRatio="none" class="line-svg">
+            <svg viewBox="0 0 360 88" preserveAspectRatio="none" class="line-svg">
               <defs>
                 <linearGradient id="speedGrad" x1="0" y1="0" x2="0" y2="1">
                   <stop offset="0%" stop-color="var(--teal)" stop-opacity="0.38" />
                   <stop offset="100%" stop-color="var(--teal)" stop-opacity="0.02" />
                 </linearGradient>
               </defs>
-              <line x1="0" y1="18" x2="360" y2="18" stroke="var(--border)" stroke-dasharray="3 3" stroke-width="0.7" />
-              <line x1="0" y1="36" x2="360" y2="36" stroke="var(--border)" stroke-dasharray="3 3" stroke-width="0.7" />
-              <line x1="0" y1="54" x2="360" y2="54" stroke="var(--border)" stroke-dasharray="3 3" stroke-width="0.7" />
-              <polygon points={speedPath.area} fill="url(#speedGrad)" />
-              <polyline points={speedPath.line} fill="none" stroke="var(--teal)" stroke-width="2" />
+              <line x1="0" y1="22" x2="360" y2="22" stroke="var(--border)" stroke-dasharray="3 3" stroke-width="0.7" />
+              <line x1="0" y1="44" x2="360" y2="44" stroke="var(--border)" stroke-dasharray="3 3" stroke-width="0.7" />
+              <line x1="0" y1="66" x2="360" y2="66" stroke="var(--border)" stroke-dasharray="3 3" stroke-width="0.7" />
+              {#if speedChart.area}
+                <polygon points={speedChart.area} fill="url(#speedGrad)" />
+                <polyline points={speedChart.line} fill="none" stroke="var(--teal)" stroke-width="2" />
+              {/if}
+              {#if speedChart.hovered}
+                <line
+                  x1={speedChart.hovered.x}
+                  y1="0"
+                  x2={speedChart.hovered.x}
+                  y2="88"
+                  stroke="var(--mauve)"
+                  stroke-dasharray="2 2"
+                  stroke-width="1"
+                />
+                <circle cx={speedChart.hovered.x} cy={speedChart.hovered.y} r="3.2" fill="var(--teal)" stroke="var(--panel)" stroke-width="1.5" />
+              {/if}
             </svg>
+            <div class="day-hits" role="presentation" onmouseleave={() => (hoverSpeedIdx = null)}>
+              {#each speedChart.coords as _, idx (idx)}
+                <div class="hit-slice" role="presentation" onmouseenter={() => (hoverSpeedIdx = idx)}></div>
+              {/each}
+            </div>
           </div>
         </div>
 
+        <!-- 体积分布 + 历史批次搬运柱状图 (真正有用、不留空白线) -->
         <div class="panel chart-panel">
           <div class="panel-header fixed-head">
-            <span class="panel-title">14-DAY THROUGHPUT</span>
+            <span class="panel-title">VOLUME & BATCH HISTORY (体量 & 批次记录)</span>
             <span class="hover-readout mono">
-              {#if hoverDay}
-                [{hoverDay.date.slice(5)}] {hoverDay.count}项 · {fmtBytes(hoverDay.bytes)}
+              {#if hoverBatch}
+                [#{hoverBatch.batch_seq}] {hoverBatch.synced_count}/{hoverBatch.total_count} 项 · {fmtBytes(hoverBatch.total_bytes)}
               {:else}
-                <i class="dot lavender-bg"></i>张数 <i class="dot pink-bg"></i>GiB
+                已传 {coverageStats.bytesPct}% ({fmtBytes(status.synced_bytes)})
               {/if}
             </span>
           </div>
-          <div class="combo-box">
-            <div class="combo-bars">
-              {#each dailyChart.list as d (d.date)}
+
+          <div class="vol-split-wrap">
+            <div class="vol-split-bar" title="全库总字节分布: 绿=已上云 / 橙=队列 / 蓝=待传">
+              <div class="green-bg" style={`width:${(status.synced_bytes / Math.max(1, coverageStats.totalBytes)) * 100}%`}></div>
+              <div class="peach-bg" style={`width:${(status.queued_bytes / Math.max(1, coverageStats.totalBytes)) * 100}%`}></div>
+              <div class="sky-bg" style={`width:${(status.pending_bytes / Math.max(1, coverageStats.totalBytes)) * 100}%`}></div>
+            </div>
+            <div class="vol-labels mono">
+              <span class="green">已上云 {fmtBytes(status.synced_bytes)}</span>
+              {#if status.queued_bytes > 0}<span class="peach">队列 {fmtBytes(status.queued_bytes)}</span>{/if}
+              <span class="sky">待传 {fmtBytes(status.pending_bytes)}</span>
+            </div>
+          </div>
+
+          <div class="batch-bars">
+            {#if recentBatchBars.list.length === 0}
+              <div class="muted" style="margin:auto;">暂无已创建批次</div>
+            {:else}
+              {#each recentBatchBars.list as b (b.batch_seq)}
+                {@const hPct = Math.max(8, (b.total_bytes / recentBatchBars.maxBytes) * 100)}
                 <div
-                  class="combo-col"
+                  class="b-slot"
                   role="img"
-                  aria-label={d.date}
-                  onmouseenter={() => (hoverDay = d)}
-                  onmouseleave={() => (hoverDay = null)}
+                  aria-label={`Batch ${b.batch_seq}`}
+                  onmouseenter={() => (hoverBatch = b)}
+                  onmouseleave={() => (hoverBatch = null)}
                 >
-                  <div class="combo-bar lavender-bg" style={`height:${(d.count / dailyChart.maxCnt) * 100}%`}></div>
+                  <div class="b-well">
+                    <div
+                      class="b-fill"
+                      class:green-bg={b.status === 'COMMITTED'}
+                      class:peach-bg={b.status === 'ACTIVE'}
+                      class:pink-bg={b.status === 'REVERTED' || b.status === 'ROLLED_BACK'}
+                      style={`height:${hPct}%`}
+                    ></div>
+                  </div>
+                  <span class="bar-year mono">#{b.batch_seq}</span>
                 </div>
               {/each}
-            </div>
-            <svg viewBox="0 0 360 92" preserveAspectRatio="none" class="combo-line-svg">
-              <polyline points={dailyChart.line} fill="none" stroke="var(--pink)" stroke-width="2.2" />
-            </svg>
+            {/if}
           </div>
         </div>
 
-        {#if (status.yearly ?? []).length > 0}
+        <!-- 年份分布图 (支持 线性 / 对数Log 切换) -->
+        {#if yearlyStats.bars.length > 0}
           <div class="panel chart-panel chart-wide">
             <div class="panel-header fixed-head">
-              <span class="panel-title">YEARLY COVERAGE (按年份覆盖 · 峰值 {maxYearTotal.toLocaleString()})</span>
+              <div class="ap-title-row">
+                <span class="panel-title">YEARLY COVERAGE (峰值 {yearlyStats.maxRaw.toLocaleString()})</span>
+                <div class="win-tabs">
+                  <button class:active={!yearLogScale} onclick={() => (yearLogScale = false)}>线性</button>
+                  <button class:active={yearLogScale} onclick={() => (yearLogScale = true)}>对数 Log</button>
+                </div>
+              </div>
               <span class="hover-readout mono">
                 {#if hoverYear}
                   [{hoverYear.year}] 已上云 {hoverYear.synced} · 队列 {hoverYear.queued} · 待传 {hoverYear.pending}
@@ -769,26 +901,21 @@
               </span>
             </div>
             <div class="css-bars">
-              <div class="grid-lines">
-                <div></div><div></div><div></div>
-              </div>
-              {#each status.yearly as y (y.year)}
-                {@const hSync = (y.synced / maxYearTotal) * 100}
-                {@const hQueue = (y.queued / maxYearTotal) * 100}
-                {@const hPend = (y.pending / maxYearTotal) * 100}
+              <div class="grid-lines"><div></div><div></div><div></div></div>
+              {#each yearlyStats.bars as b (b.raw.year)}
                 <div
                   class="bar-slot"
                   role="img"
-                  aria-label={`${y.year}`}
-                  onmouseenter={() => (hoverYear = y)}
+                  aria-label={`${b.raw.year}`}
+                  onmouseenter={() => (hoverYear = b.raw)}
                   onmouseleave={() => (hoverYear = null)}
                 >
                   <div class="bar-well">
-                    <div class="seg sky-bg" style={`height:${hPend}%`}></div>
-                    <div class="seg peach-bg" style={`height:${hQueue}%`}></div>
-                    <div class="seg green-bg" style={`height:${hSync}%`}></div>
+                    <div class="seg sky-bg" style={`height:${b.hPend}%`}></div>
+                    <div class="seg peach-bg" style={`height:${b.hQueue}%`}></div>
+                    <div class="seg green-bg" style={`height:${b.hSync}%`}></div>
                   </div>
-                  <span class="bar-year mono">{y.year}</span>
+                  <span class="bar-year mono">{b.label}</span>
                 </div>
               {/each}
             </div>
@@ -796,7 +923,7 @@
         {/if}
       </section>
 
-      <!-- 3. 四态事务控制中心 + 拉取前筛选策略 (上限 + LivePhoto + Locked) -->
+      <!-- 3. 四态事务控制中心 (含折叠预览开关) -->
       <section class="panel">
         <div class="panel-header">
           <div class="stepper">
@@ -921,56 +1048,65 @@
 
           <div class="filter-bar">
             <div class="tabs">
-              {#each [['ALL', '全部'], ['QUEUED', '待拉取'], ['PULLED', '已拉取'], ['FREED_ON_PIXEL', '已释放'], ['LIVE', '实况'], ['VIDEO', '仅视频']] as [k, label]}
-                <button
-                  class:tab-on={batchFilter === k}
-                  onclick={() => {
-                    batchFilter = k as typeof batchFilter;
-                    batchPage = 0;
-                  }}
-                >
-                  {label}
-                </button>
-              {/each}
+              <button class="btn-ghost" onclick={togglePreview}>
+                {previewExpanded ? '▾ 收起预览' : `▸ 展开预览 (${activeItems.length})`}
+              </button>
+              {#if previewExpanded}
+                {#each [['ALL', '全部'], ['QUEUED', '待拉取'], ['PULLED', '已拉取'], ['FREED_ON_PIXEL', '已释放'], ['LIVE', '实况'], ['VIDEO', '仅视频']] as [k, label]}
+                  <button
+                    class:tab-on={batchFilter === k}
+                    onclick={() => {
+                      batchFilter = k as typeof batchFilter;
+                      batchPage = 0;
+                    }}
+                  >
+                    {label}
+                  </button>
+                {/each}
+              {/if}
             </div>
-            <div class="pager mono">
-              <button disabled={batchPage === 0} onclick={() => batchPage--}>&lt;</button>
-              <span>{batchPage + 1}/{totalPages} ({filteredBatchItems.length})</span>
-              <button disabled={batchPage + 1 >= totalPages} onclick={() => batchPage++}>&gt;</button>
-            </div>
+            {#if previewExpanded}
+              <div class="pager mono">
+                <button disabled={batchPage === 0} onclick={() => batchPage--}>&lt;</button>
+                <span>{batchPage + 1}/{totalPages} ({filteredBatchItems.length})</span>
+                <button disabled={batchPage + 1 >= totalPages} onclick={() => batchPage++}>&gt;</button>
+              </div>
+            {/if}
           </div>
 
-          <div class="thumb-grid">
-            {#each pagedItems as item (item.id)}
-              <div
-                class="thumb"
-                class:pulled={item.state === 'PULLED'}
-                class:freed={item.state === 'FREED_ON_PIXEL'}
-              >
-                <button class="thumb-open" onclick={() => openPreview(item)} title={`预览 ${item.original_name}`}>
-                  <img src={withUser(`/api/assets/${item.id}/thumbnail`)} alt={item.original_name} loading="lazy" />
-                </button>
-                {#if item.is_live}
-                  <span class="badge-tl live-pill mono">LIVE</span>
-                {:else if item.visibility === 'locked'}
-                  <span class="badge-tl lock-pill mono">LOCK</span>
-                {/if}
-                <button
-                  class="skip-btn"
-                  disabled={busy}
-                  onclick={() => act(`/api/assets/${item.id}/skip`, `已永久跳过 ${item.original_name}`)}
+          {#if previewExpanded}
+            <div class="thumb-grid">
+              {#each pagedItems as item (item.id)}
+                <div
+                  class="thumb"
+                  class:pulled={item.state === 'PULLED'}
+                  class:freed={item.state === 'FREED_ON_PIXEL'}
                 >
-                  跳过
-                </button>
-                <div class="thumb-meta mono">
-                  <span>{item.type === 'VIDEO' ? 'VID' : 'IMG'} {fmtBytes(item.size)}</span>
-                  <span class:green={item.state === 'FREED_ON_PIXEL'} class:peach={item.state === 'PULLED'}>
-                    {item.state === 'FREED_ON_PIXEL' ? 'FREED' : item.state === 'PULLED' ? 'PULLED' : 'QUEUE'}
-                  </span>
+                  <button class="thumb-open" onclick={() => openPreview(item)} title={`预览 ${item.original_name}`}>
+                    <img src={withUser(`/api/assets/${item.id}/thumbnail`)} alt={item.original_name} loading="lazy" />
+                  </button>
+                  {#if item.is_live}
+                    <span class="badge-tl live-pill mono">LIVE</span>
+                  {:else if item.visibility === 'locked'}
+                    <span class="badge-tl lock-pill mono">LOCK</span>
+                  {/if}
+                  <button
+                    class="skip-btn"
+                    disabled={busy}
+                    onclick={() => act(`/api/assets/${item.id}/skip`, `已永久跳过 ${item.original_name}`)}
+                  >
+                    跳过
+                  </button>
+                  <div class="thumb-meta mono">
+                    <span>{item.type === 'VIDEO' ? 'VID' : 'IMG'} {fmtBytes(item.size)}</span>
+                    <span class:green={item.state === 'FREED_ON_PIXEL'} class:peach={item.state === 'PULLED'}>
+                      {item.state === 'FREED_ON_PIXEL' ? 'FREED' : item.state === 'PULLED' ? 'PULLED' : 'QUEUE'}
+                    </span>
+                  </div>
                 </div>
-              </div>
-            {/each}
-          </div>
+              {/each}
+            </div>
+          {/if}
         {/if}
       </section>
 
@@ -1286,6 +1422,9 @@
   .user-tabs button:hover, .theme-group button:hover, .win-tabs button:hover { opacity: 1; }
   .user-tabs button.active, .theme-group button.active, .win-tabs button.active { background: var(--mauve); color: var(--on-accent); opacity: 1; font-weight: 800; box-shadow: 0 1px 4px rgba(0, 0, 0, 0.25); }
 
+  .win-bar { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px; flex-wrap: wrap; }
+  .custom-win { display: flex; align-items: center; gap: 4px; font-size: 11px; color: var(--muted); }
+  .custom-win input { width: 58px; padding: 3px 5px; background: var(--well); border: 1px solid var(--border); color: var(--text); border-radius: 4px; font-size: 11px; }
   .speed-ctrl { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
   .user-strip { display: flex; align-items: center; gap: 10px; padding: 4px 2px; }
   .overview-panel { border-top: 3px solid var(--teal); }
@@ -1299,22 +1438,31 @@
   .member-sub { font-size: 11px; color: var(--muted); }
 
   .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 14px; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.03); }
+  .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
   .kpi-grid > .panel:nth-child(1) { border-top: 3px solid var(--mauve); }
   .kpi-grid > .panel:nth-child(2) { border-top: 3px solid var(--green); }
   .kpi-grid > .panel:nth-child(3) { border-top: 3px solid var(--peach); }
   .kpi-grid > .panel:nth-child(4) { border-top: 3px solid var(--sky); }
 
+  .kpi-top { display: flex; justify-content: space-between; align-items: center; gap: 6px; margin-bottom: 6px; }
+  .kpi-label { font-size: 11px; color: var(--muted); letter-spacing: 0.06em; font-weight: 700; }
+  .kpi-pill { font-size: 11px; font-weight: 700; padding: 2px 7px; border-radius: 99px; background: var(--well); border: 1px solid var(--border); color: var(--text); }
+  .green-pill { color: var(--green); border-color: rgba(64, 160, 43, 0.35); }
+  .peach-pill { color: var(--peach); border-color: rgba(254, 100, 11, 0.35); }
+  .sky-pill { color: var(--sky); border-color: rgba(4, 165, 229, 0.35); }
+
+  .donut-row { display: flex; align-items: center; gap: 12px; }
+  .donut-svg { width: 52px; height: 52px; flex-shrink: 0; }
+  .kpi-val { font-size: 26px; font-weight: 800; line-height: 1.1; margin: 2px 0 6px; font-variant-numeric: tabular-nums; }
+  .kpi-sub { font-size: 11px; color: var(--muted); }
+  .kpi-foot { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 11px; color: var(--muted); }
+  .micro-pill { padding: 1px 6px; border-radius: 4px; font-size: 10px; font-weight: 700; }
+  .skip-pill { background: rgba(234, 118, 203, 0.16); color: var(--pink); }
+
   .panel-header { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
   .fixed-head { min-height: 22px; }
   .panel-title { font-size: 11px; font-weight: 700; letter-spacing: 0.07em; color: var(--muted); }
   .hover-readout { font-size: 11px; color: var(--text); display: flex; align-items: center; gap: 6px; }
-
-  .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; }
-  .donut-kpi { display: flex; align-items: center; gap: 14px; }
-  .donut-svg { width: 56px; height: 56px; flex-shrink: 0; }
-  .kpi-label { font-size: 11px; color: var(--muted); letter-spacing: 0.06em; font-weight: 600; }
-  .kpi-val { font-size: 25px; font-weight: 800; margin: 4px 0 2px; font-variant-numeric: tabular-nums; }
-  .kpi-sub { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
 
   .green { color: var(--green); }
   .teal { color: var(--teal); }
@@ -1329,24 +1477,30 @@
   .pink-bg { background: var(--pink); }
   .dot { display: inline-block; width: 8px; height: 8px; border-radius: 2px; }
 
-  .charts-row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .charts-row { display: grid; grid-template-columns: 1.15fr 1fr; gap: 12px; }
   .chart-wide { grid-column: 1 / -1; }
-  @media (max-width: 820px) { .charts-row { grid-template-columns: 1fr; } }
+  @media (max-width: 860px) { .charts-row { grid-template-columns: 1fr; } }
 
-  .line-box { position: relative; height: 116px; background: var(--well); border: 1px solid var(--border); border-radius: 6px; padding: 8px; box-sizing: border-box; }
+  .line-box { position: relative; height: 104px; background: var(--well); border: 1px solid var(--border); border-radius: 6px; padding: 6px; box-sizing: border-box; }
   .line-svg { width: 100%; height: 100%; display: block; }
+  .day-hits { position: absolute; inset: 0; display: flex; }
+  .hit-slice { flex: 1; cursor: crosshair; }
 
-  .combo-box { position: relative; height: 116px; background: var(--well); border: 1px solid var(--border); border-radius: 6px; padding: 8px; box-sizing: border-box; }
-  .combo-bars { height: 100%; display: flex; align-items: flex-end; gap: 4px; }
-  .combo-col { flex: 1; height: 100%; display: flex; align-items: flex-end; cursor: crosshair; }
-  .combo-col:hover { background: rgba(183, 189, 248, 0.12); }
-  .combo-bar { width: 100%; border-radius: 2px 2px 0 0; opacity: 0.72; }
-  .combo-line-svg { position: absolute; inset: 8px; width: calc(100% - 16px); height: calc(100% - 16px); pointer-events: none; }
+  .vol-split-wrap { margin-bottom: 10px; }
+  .vol-split-bar { display: flex; height: 9px; background: var(--well); border-radius: 99px; overflow: hidden; border: 1px solid var(--border); }
+  .vol-split-bar div { height: 100%; }
+  .vol-labels { display: flex; gap: 12px; font-size: 11px; margin-top: 5px; flex-wrap: wrap; }
 
-  .css-bars { position: relative; display: flex; align-items: stretch; gap: 6px; height: 128px; padding: 10px 8px 6px; background: var(--well); border: 1px solid var(--border); border-radius: 6px; overflow-x: auto; }
+  .batch-bars { display: flex; align-items: stretch; gap: 6px; height: 96px; padding: 8px; background: var(--well); border: 1px solid var(--border); border-radius: 6px; overflow-x: auto; }
+  .b-slot { flex: 1 0 26px; max-width: 44px; display: flex; flex-direction: column; align-items: center; cursor: crosshair; }
+  .b-slot:hover { background: rgba(198, 160, 246, 0.12); border-radius: 4px; }
+  .b-well { flex: 1; width: 70%; display: flex; align-items: flex-end; }
+  .b-fill { width: 100%; border-radius: 2px 2px 0 0; }
+
+  .css-bars { position: relative; display: flex; align-items: stretch; gap: 4px; height: 128px; padding: 10px 8px 6px; background: var(--well); border: 1px solid var(--border); border-radius: 6px; overflow-x: auto; }
   .grid-lines { position: absolute; inset: 10px 8px 24px; display: flex; flex-direction: column; justify-content: space-between; pointer-events: none; }
   .grid-lines div { border-top: 1px dashed var(--border); opacity: 0.65; }
-  .bar-slot { position: relative; z-index: 1; flex: 1 0 30px; display: flex; flex-direction: column; align-items: center; cursor: crosshair; }
+  .bar-slot { position: relative; z-index: 1; flex: 1 0 24px; display: flex; flex-direction: column; align-items: center; cursor: crosshair; }
   .bar-slot:hover { background: rgba(198, 160, 246, 0.12); border-radius: 4px; }
   .bar-well { flex: 1; width: 65%; max-width: 24px; display: flex; flex-direction: column; justify-content: flex-end; gap: 1px; }
   .seg { width: 100%; border-radius: 2px; }
@@ -1405,8 +1559,10 @@
   .thumb-open img { width: 100%; height: 100%; object-fit: cover; display: block; }
   .badge-tl { position: absolute; top: 4px; left: 4px; padding: 1px 5px; border-radius: 3px; font-size: 9px; font-weight: 800; pointer-events: none; }
   .mini-tag { padding: 1px 5px; border-radius: 3px; font-size: 10px; font-weight: 700; margin-left: 5px; }
-  .live-pill { background: rgba(198, 160, 246, 0.88); color: #181926; }
-  .lock-pill { background: rgba(237, 135, 150, 0.88); color: #181926; }
+  .live-pill { background: rgba(198, 160, 246, 0.25); color: var(--mauve); }
+  .lock-pill { background: rgba(237, 135, 150, 0.25); color: var(--red); }
+  .badge-tl.live-pill { background: rgba(198, 160, 246, 0.9); color: #181926; }
+  .badge-tl.lock-pill { background: rgba(237, 135, 150, 0.9); color: #181926; }
 
   .skip-btn { position: absolute; top: 4px; right: 4px; padding: 2px 6px; font-size: 10px; background: rgba(24, 25, 38, 0.85); color: #cad3f5; border: 1px solid #494d64; opacity: 0; transition: opacity 0.15s; }
   .thumb:hover .skip-btn { opacity: 1; }

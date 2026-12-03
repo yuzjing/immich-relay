@@ -132,6 +132,7 @@ type StatusSnapshot struct {
 	QueuedCount        int               `json:"queued_count"`
 	SyncedCount        int               `json:"synced_count"`
 	PendingCount       int               `json:"pending_count"`
+	SyncedLiveCount    int               `json:"synced_live_count"`
 	LivePendingCount   int               `json:"live_pending_count"`
 	LockedPendingCount int               `json:"locked_pending_count"`
 	SkippedCount       int               `json:"skipped_count"`
@@ -297,7 +298,7 @@ func BuildGlobalOverview(ctx context.Context, ordered []*RelayManager, meter *Ba
 		wg.Add(1)
 		go func(idx int, mgr *RelayManager) {
 			defer wg.Done()
-			snaps[idx], errs[idx] = mgr.Status(ctx, force, "60s", webdavOn, metricsOn)
+			snaps[idx], errs[idx] = mgr.Status(ctx, force, "60s", 60, webdavOn, metricsOn)
 		}(i, m)
 	}
 	wg.Wait()
@@ -306,7 +307,7 @@ func BuildGlobalOverview(ctx context.Context, ordered []*RelayManager, meter *Ba
 	}
 
 	ov := &GlobalOverview{
-		Live:    meter.Snapshot("60s", ordered[0].db),
+		Live:    meter.Snapshot("60s", 60, ordered[0].db),
 		Members: make([]MemberOverview, 0, len(snaps)),
 	}
 	dailyMap := make(map[string]*DailyThroughput)
@@ -368,7 +369,7 @@ func (m *RelayManager) invalidateCacheLocked() {
 	m.cache = nil
 }
 
-func (m *RelayManager) Status(ctx context.Context, forceRefresh bool, window string, webdavOn, metricsOn bool) (*StatusSnapshot, error) {
+func (m *RelayManager) Status(ctx context.Context, forceRefresh bool, window string, customMin int, webdavOn, metricsOn bool) (*StatusSnapshot, error) {
 	m.mu.RLock()
 	c := m.cache
 	incLocked := m.limits.IncludeLocked
@@ -458,6 +459,7 @@ func (m *RelayManager) Status(ctx context.Context, forceRefresh bool, window str
 		QueuedCount:        c.queued.Total,
 		SyncedCount:        c.synced.Total,
 		PendingCount:       c.pending.Total,
+		SyncedLiveCount:    c.synced.LiveCount,
 		LivePendingCount:   c.pending.LiveCount,
 		LockedPendingCount: c.pending.LockedCount,
 		SkippedCount:       c.skipped,
@@ -481,7 +483,7 @@ func (m *RelayManager) Status(ctx context.Context, forceRefresh bool, window str
 		},
 		Yearly:       yearly,
 		Daily:        daily,
-		Live:         m.meter.Snapshot(window, m.db),
+		Live:         m.meter.Snapshot(window, customMin, m.db),
 		Autopilot:    m.autopilot,
 		CurrentBatch: curBatch,
 		Batches:      batches,

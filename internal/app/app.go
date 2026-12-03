@@ -104,14 +104,16 @@ func (a *Application) Run(ctx context.Context) error {
 
 	mux.HandleFunc("GET /api/metrics/live", func(w http.ResponseWriter, r *http.Request) {
 		win := r.URL.Query().Get("window")
-		writeJSON(w, http.StatusOK, meter.Snapshot(win, db))
+		mins := ParseCustomMinutes(r.URL.Query().Get("minutes"))
+		writeJSON(w, http.StatusOK, meter.Snapshot(win, mins, db))
 	})
 
 	mux.HandleFunc("GET /api/status", func(w http.ResponseWriter, r *http.Request) {
 		m := resolveMgr(r)
 		force := r.URL.Query().Get("refresh") == "1"
 		win := r.URL.Query().Get("window")
-		st, err := m.Status(r.Context(), force, win, webdavEnabled.Load(), metricsEnabled.Load())
+		mins := ParseCustomMinutes(r.URL.Query().Get("minutes"))
+		st, err := m.Status(r.Context(), force, win, mins, webdavEnabled.Load(), metricsEnabled.Load())
 		if err != nil {
 			writeErr(w, http.StatusBadGateway, err)
 			return
