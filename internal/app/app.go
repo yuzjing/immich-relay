@@ -180,7 +180,11 @@ func (a *Application) Run(ctx context.Context) error {
 	mux.HandleFunc("POST /api/batch/commit", func(w http.ResponseWriter, r *http.Request) {
 		m := resolveMgr(r)
 		onlyFreed := r.URL.Query().Get("mode") == "freed"
-		count, err := m.CommitBatch(r.Context(), onlyFreed, "manual")
+		var seq int64
+		if s := r.URL.Query().Get("seq"); s != "" {
+			seq, _ = strconv.ParseInt(s, 10, 64)
+		}
+		count, err := m.CommitBatch(r.Context(), seq, onlyFreed, "manual")
 		if err != nil {
 			writeErr(w, http.StatusBadGateway, err)
 			return
@@ -190,7 +194,11 @@ func (a *Application) Run(ctx context.Context) error {
 
 	mux.HandleFunc("POST /api/batch/rollback", func(w http.ResponseWriter, r *http.Request) {
 		m := resolveMgr(r)
-		count, err := m.RollbackBatch(r.Context(), "manual")
+		var seq int64
+		if s := r.URL.Query().Get("seq"); s != "" {
+			seq, _ = strconv.ParseInt(s, 10, 64)
+		}
+		count, err := m.RollbackBatch(r.Context(), seq, "manual")
 		if err != nil {
 			writeErr(w, http.StatusBadGateway, err)
 			return

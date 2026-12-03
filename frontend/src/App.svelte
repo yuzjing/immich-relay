@@ -136,6 +136,7 @@
     synced_bytes: number;
     queued_bytes: number;
     pending_bytes: number;
+    resident_cap_gb: number;
     limit_mode: LimitMode;
     max_batch_gb: number;
     max_batch_count: number;
@@ -149,7 +150,7 @@
     yearly: YearTelemetry[];
     live: LiveMetrics;
     autopilot: AutopilotConfig;
-    current_batch: BatchLease | null;
+    active_batches: BatchLease[];
     batches: BatchSummary[];
   }
 
@@ -188,6 +189,8 @@
   let hoverSpeedIdx = $state<number | null>(null);
   let hoverBatch = $state<BatchSummary | null>(null);
 
+  // 0 表示查看全部活跃批次合并池；>0 表示聚焦某个具体批次
+  let selectedActiveSeq = $state(0);
   let previewExpanded = $state(
     typeof localStorage !== 'undefined' ? localStorage.getItem('relay_preview_open') !== '0' : true
   );
@@ -223,26 +226,62 @@
   const memberColors = ['var(--mauve)', 'var(--teal)', 'var(--peach)', 'var(--sky)', 'var(--pink)'];
 
   const userParam = $derived(currentUserSlug ? `user=${encodeURIComponent(currentUserSlug)}` : '');
-  const batchItems = $derived(status?.current_batch?.items ?? []);
-  const activeItems = $derived(
-    batchItems.filter((i) => i.state === 'QUEUED' || i.state === 'PULLED' || i.state === 'FREED_ON_PIXEL')
-  );
-  const activeImages = $derived(activeItems.filter((i) => i.type !== 'VIDEO').length);
-  const activeVideos = $derived(activeItems.filter((i) => i.type === 'VIDEO').length);
-  const activeLive = $derived(activeItems.filter((i) => i.is_live).length);
-  const pulledCount = $derived(activeItems.filter((i) => i.state === 'PULLED').length);
-  const freedCount = $derived(activeItems.filter((i) => i.state === 'FREED_ON_PIXEL').length);
+  const activeBatches = $derived(status?.active_batches ?? []);
 
-  const batchBytesTotal = $derived(activeItems.reduce((a, i) => a + i.size, 0));
-  const freedBytes = $derived(
-    activeItems.filter((i) => i.state === 'FREED_ON_PIXEL').reduce((a, i) => a + i.size, 0)
+  // 全活跃批次合并项（用于 KPI、进度、以及在“全部活跃”下展示）
+  const allActiveItems = $derived.by(() => {
+    const out: RelayItem[] = [];
+    for (const b of activeBatches) {
+      for (const it of b.items ?? []) {
+        if (it.state === 'QUEUED' || it.state === 'PULLED' || it.state === 'FREED_ON_PIXEL') {
+          out.push(it);
+        }
+      }
+    }
+    return out;
+  });
+
+  // 当前选中的局部或全部活跃项
+  const viewItems = $derived.by(() => {
+    if (selectedActiveSeq === 0) return allActiveItems;
+    const found = activeBatches.find((b) => b.batch_seq === selectedActiveSeq);
+    if (!found) return allActiveItems;
+    return (found.items ?? []).filter(
+      (i) => i.state === 'QUEUED' || i.state === 'PULLED' || i.state === 'FREED_ON_PIXEL'
+    );
+  });
+
+  const allQueuedCount = $derived(allActiveItems.filter((i) => i.state === 'QUEUED').length);
+  const allPulledCount = $derived(allActiveItems.filter((i) => i.state === 'PULLED').length);
+  const allFreedCount = $derived(allActiveItems.filter((i) => i.state === 'FREED_ON_PIXEL').length);
+  const allActiveImages = $derived(allActiveItems.filter((i) => i.type !== 'VIDEO').length);
+  const allActiveVideos = $derived(allActiveItems.filter((i) => i.type === 'VIDEO').length);
+  const allActiveLive = $derived(allActiveItems.filter((i) => i.is_live).length);
+  const allActiveBytes = $derived(allActiveItems.reduce((a, i) => a + i.size, 0));
+  const residentBytes = $derived(
+    allActiveItems.filter((i) => i.state === 'QUEUED' || i.state === 'PULLED').reduce((a, i) => a + i.size, 0)
   );
-  const pulledBytes = $derived(
-    activeItems.filter((i) => i.state === 'PULLED').reduce((a, i) => a + i.size, 0)
+
+  const viewFreedCount = $derived(viewItems.filter((i) => i.state === 'FREED_ON_PIXEL').length);
+  const viewPulledCount = $derived(viewItems.filter((i) => i.state === 'PULLED').length);
+  const viewBytesTotal = $derived(viewItems.reduce((a, i) => a + i.size, 0));
+  const viewFreedBytes = $derived(
+    viewItems.filter((i) => i.state === 'FREED_ON_PIXEL').reduce((a, i) => a + i.size, 0)
   );
+  const viewPulledBytes = $derived(
+    viewItems.filter((i) => i.state === 'PULLED').reduce((a, i) => a + i.size, 0)
+  );
+
+  const canLockNext = $derived.by(() => {
+    if (!status) return false;
+    if (status.pending_count === 0) return false;
+    if (allQueuedCount > 0) return false;
+    const capBytes = (status.resident_cap_gb || 85) * 1024 * 1024 * 1024;
+    return capBytes - residentBytes >= 256 * 1024 * 1024;
+  });
 
   const filteredBatchItems = $derived.by(() => {
-    return activeItems.filter((i) => {
+    return viewItems.filter((i) => {
       if (batchFilter === 'ALL') return true;
       if (batchFilter === 'VIDEO') return i.type === 'VIDEO';
       if (batchFilter === 'LIVE') return i.is_live;
@@ -252,7 +291,6 @@
   const totalPages = $derived(Math.max(1, Math.ceil(filteredBatchItems.length / PAGE_SIZE)));
   const pagedItems = $derived(filteredBatchItems.slice(batchPage * PAGE_SIZE, (batchPage + 1) * PAGE_SIZE));
 
-  // 四色 Donut + 双维度百分比 (按数量 vs 按体积)
   const coverageStats = $derived.by(() => {
     const s = status?.synced_count ?? 0;
     const q = status?.queued_count ?? 0;
@@ -282,7 +320,6 @@
     };
   });
 
-  // 年份统计（支持 线性 / 对数Log10 切换）
   const yearlyStats = $derived.by(() => {
     const list = status?.yearly ?? [];
     const maxRaw = Math.max(1, ...list.map((y) => y.synced + y.queued + y.pending));
@@ -307,14 +344,12 @@
     return { maxRaw, bars };
   });
 
-  // 历史批次对比柱状图（替代无意义的 14 天空线）
   const recentBatchBars = $derived.by(() => {
     const list = [...(status?.batches ?? [])].slice(0, 14).reverse();
     const maxBytes = Math.max(1, ...list.map((b) => b.total_bytes));
     return { list, maxBytes };
   });
 
-  // WebDAV 交互式速率图 (Grafana/Beszel 十字准线 + 悬停点)
   const speedChart = $derived.by(() => {
     const arr = live.series ?? [];
     const realPeak = arr.length > 0 ? Math.max(...arr.map((p) => p.mbps)) : 0;
@@ -350,8 +385,8 @@
 
   const currentStep = $derived.by(() => {
     if (!status) return 1;
-    if (!status.current_batch || activeItems.length === 0) return status.pending_count === 0 ? 4 : 1;
-    if (freedCount > 0) return 3;
+    if (allActiveItems.length === 0) return status.pending_count === 0 ? 4 : 1;
+    if (allFreedCount > 0) return 3;
     return 2;
   });
 
@@ -483,6 +518,7 @@
 
   async function switchUser(slug: string) {
     currentUserSlug = slug;
+    selectedActiveSeq = 0;
     inspectedSeq = null;
     traceResults = [];
     batchPage = 0;
@@ -506,6 +542,11 @@
       limitCount = data.max_batch_count;
       livePhotoMode = data.live_photo_mode || 'still_only';
       includeLocked = !!data.include_locked;
+
+      // 若选中的批次已归档闭合，自动退回 0（全部活跃）
+      if (selectedActiveSeq > 0 && !(data.active_batches ?? []).some((b: BatchLease) => b.batch_seq === selectedActiveSeq)) {
+        selectedActiveSeq = 0;
+      }
       if (batchPage >= Math.ceil(filteredBatchItems.length / PAGE_SIZE)) batchPage = 0;
     } catch (e) {
       errorMsg = e instanceof Error ? e.message : String(e);
@@ -686,7 +727,7 @@
         </div>
       {/if}
 
-      <!-- 1. 四维全对齐 KPI 卡片 (每张右上角都有体积胶囊 + 底部统一图/视 + 异常微标按需出现) -->
+      <!-- 1. 四维全对齐 KPI 卡片 -->
       <section class="kpi-grid">
         <div class="panel kpi">
           <div class="kpi-top">
@@ -732,14 +773,14 @@
 
         <div class="panel kpi">
           <div class="kpi-top">
-            <span class="kpi-label">ACTIVE QUEUE</span>
-            <span class="kpi-pill mono peach-pill">{fmtBytes(batchBytesTotal)}</span>
+            <span class="kpi-label">ACTIVE QUEUE ({activeBatches.length} 批)</span>
+            <span class="kpi-pill mono peach-pill">{fmtBytes(allActiveBytes)}</span>
           </div>
-          <div class="kpi-val peach">{activeItems.length.toLocaleString()}</div>
+          <div class="kpi-val peach">{allActiveItems.length.toLocaleString()}</div>
           <div class="kpi-foot mono">
-            <span>图 {activeImages} · 视 {activeVideos}</span>
-            {#if activeLive > 0}<span class="micro-pill live-pill">实况 {activeLive}</span>{/if}
-            {#if activeItems.length > 0}<span class="muted">拉{pulledCount}/释{freedCount}</span>{/if}
+            <span>图 {allActiveImages} · 视 {allActiveVideos}</span>
+            {#if allActiveLive > 0}<span class="micro-pill live-pill">实况 {allActiveLive}</span>{/if}
+            {#if allActiveItems.length > 0}<span class="muted">拉{allPulledCount}/释{allFreedCount}</span>{/if}
           </div>
         </div>
 
@@ -758,9 +799,8 @@
         </div>
       </section>
 
-      <!-- 2. 三栏全彩实用图表 (交互式 WebDAV 速率 + 存储与批次体量 + 对数/线性年份图) -->
+      <!-- 2. 三栏全彩实用图表 -->
       <section class="charts-row">
-        <!-- 交互式 WebDAV 速率图表 (Beszel/Grafana 十字准线) -->
         <div class="panel chart-panel">
           <div class="panel-header fixed-head">
             <span class="panel-title">WEBDAV TRANSFER RATE</span>
@@ -806,15 +846,7 @@
                 <polyline points={speedChart.line} fill="none" stroke="var(--teal)" stroke-width="2" />
               {/if}
               {#if speedChart.hovered}
-                <line
-                  x1={speedChart.hovered.x}
-                  y1="0"
-                  x2={speedChart.hovered.x}
-                  y2="88"
-                  stroke="var(--mauve)"
-                  stroke-dasharray="2 2"
-                  stroke-width="1"
-                />
+                <line x1={speedChart.hovered.x} y1="0" x2={speedChart.hovered.x} y2="88" stroke="var(--mauve)" stroke-dasharray="2 2" stroke-width="1" />
                 <circle cx={speedChart.hovered.x} cy={speedChart.hovered.y} r="3.2" fill="var(--teal)" stroke="var(--panel)" stroke-width="1.5" />
               {/if}
             </svg>
@@ -826,7 +858,6 @@
           </div>
         </div>
 
-        <!-- 体积分布 + 历史批次搬运柱状图 (真正有用、不留空白线) -->
         <div class="panel chart-panel">
           <div class="panel-header fixed-head">
             <span class="panel-title">VOLUME & BATCH HISTORY (体量 & 批次记录)</span>
@@ -881,7 +912,6 @@
           </div>
         </div>
 
-        <!-- 年份分布图 (支持 线性 / 对数Log 切换) -->
         {#if yearlyStats.bars.length > 0}
           <div class="panel chart-panel chart-wide">
             <div class="panel-header fixed-head">
@@ -923,7 +953,7 @@
         {/if}
       </section>
 
-      <!-- 3. 四态事务控制中心 (含折叠预览开关) -->
+      <!-- 3. 多活跃批次控制中心 (支持上批未释放完继续锁下一批) -->
       <section class="panel">
         <div class="panel-header">
           <div class="stepper">
@@ -978,10 +1008,30 @@
           </div>
         </div>
 
+        <!-- 多活跃批次切换栏 -->
+        {#if activeBatches.length > 0}
+          <div class="active-batch-strip">
+            <div class="win-tabs">
+              <button class:active={selectedActiveSeq === 0} onclick={() => { selectedActiveSeq = 0; batchPage = 0; }}>
+                全部活跃 ({activeBatches.length}批 / {allActiveItems.length}项)
+              </button>
+              {#each activeBatches as ab (ab.batch_seq)}
+                {@const abItems = (ab.items ?? []).filter((i) => i.state === 'QUEUED' || i.state === 'PULLED' || i.state === 'FREED_ON_PIXEL')}
+                <button class:active={selectedActiveSeq === ab.batch_seq} onclick={() => { selectedActiveSeq = ab.batch_seq; batchPage = 0; }}>
+                  #{ab.batch_seq} ({abItems.length}项)
+                </button>
+              {/each}
+            </div>
+            <span class="muted mono">
+              手机端驻留水位：{fmtBytes(residentBytes)} / {status.resident_cap_gb} GiB
+            </span>
+          </div>
+        {/if}
+
         <div class="batch-bar">
           <div class="mono">
-            {#if status.current_batch && activeItems.length > 0}
-              BATCH #{status.current_batch.batch_seq} · {activeItems.length} 项 ({fmtBytes(batchBytesTotal)}) · 已拉取 {pulledCount} · 已释放 {freedCount}
+            {#if viewItems.length > 0}
+              {selectedActiveSeq === 0 ? `ALL ACTIVE (${activeBatches.length}批)` : `BATCH #${selectedActiveSeq}`} · {viewItems.length} 项 ({fmtBytes(viewBytesTotal)}) · 已拉取 {viewPulledCount} · 已释放 {viewFreedCount}
             {:else}
               IDLE · 策略:
               {#if status.limit_mode === 'size'}{status.max_batch_gb} GiB
@@ -992,64 +1042,81 @@
           </div>
 
           <div class="actions">
-            {#if !status.current_batch || activeItems.length === 0}
+            <!-- 只要没有未拉取的 QUEUED 项且手机水位足够，随时允许继续锁定下一批 -->
+            <button
+              class="btn-primary"
+              disabled={busy || !canLockNext}
+              title={allQueuedCount > 0 ? '请先在 Pixel 拉取完当前 QUEUED 项' : '锁定下一批增量资产加入 WebDAV 队列'}
+              onclick={() => act('/api/batch/next', '已锁定新批次加入 WebDAV 队列，请在 Pixel XL 运行 RoundSync 拉取')}
+            >
+              {allQueuedCount > 0
+                ? `等待拉取 (${allQueuedCount} 项)`
+                : `锁定下一批 (${status.limit_mode === 'count' ? `${status.max_batch_count} 项` : `${status.max_batch_gb} GB`})`}
+            </button>
+
+            {#if allFreedCount > 0 && selectedActiveSeq === 0}
               <button
                 class="btn-primary"
-                disabled={busy || status.pending_count === 0}
-                onclick={() => act('/api/batch/next', '已锁定新批次，请在 Pixel XL 使用 RoundSync 拉取')}
-              >
-                锁定下一批 ({status.limit_mode === 'count' ? `${status.max_batch_count} 项` : `${status.max_batch_gb} GB`})
-              </button>
-            {:else}
-              {#if freedCount > 0}
-                <button
-                  class="btn-primary"
-                  class:armed={confirmKey === 'commit-freed'}
-                  disabled={busy}
-                  onclick={() =>
-                    armConfirm('commit-freed', () =>
-                      act('/api/batch/commit?mode=freed', `已提交 ${freedCount} 个终端确认释放的资产`)
-                    )}
-                >
-                  {confirmKey === 'commit-freed' ? '确认提交已释放项?' : `提交已释放 (${freedCount})`}
-                </button>
-              {/if}
-              <button
-                class="btn-ghost"
-                class:armed={confirmKey === 'commit-all'}
+                class:armed={confirmKey === 'commit-freed-all'}
                 disabled={busy}
                 onclick={() =>
-                  armConfirm('commit-all', () =>
-                    act('/api/batch/commit', '已强制全部标记为 gphotos-synced')
+                  armConfirm('commit-freed-all', () =>
+                    act('/api/batch/commit?mode=freed', `已提交全部活跃批次中 ${allFreedCount} 个已释放资产`)
                   )}
               >
-                {confirmKey === 'commit-all' ? '确认全部已传 Google? 再次点击!' : `强制全部 Commit (${activeItems.length})`}
+                {confirmKey === 'commit-freed-all' ? '确认提交全部已释放?' : `一键提交已释放 (${allFreedCount})`}
+              </button>
+            {:else if viewFreedCount > 0 && selectedActiveSeq > 0}
+              <button
+                class="btn-primary"
+                class:armed={confirmKey === `commit-freed-${selectedActiveSeq}`}
+                disabled={busy}
+                onclick={() =>
+                  armConfirm(`commit-freed-${selectedActiveSeq}`, () =>
+                    act(`/api/batch/commit?mode=freed&seq=${selectedActiveSeq}`, `已提交 #${selectedActiveSeq} 中 ${viewFreedCount} 个已释放资产`)
+                  )}
+              >
+                {confirmKey === `commit-freed-${selectedActiveSeq}` ? '确认提交本批已释放?' : `提交本批已释放 (${viewFreedCount})`}
+              </button>
+            {/if}
+
+            {#if selectedActiveSeq > 0 && viewItems.length > 0}
+              <button
+                class="btn-ghost"
+                class:armed={confirmKey === `commit-force-${selectedActiveSeq}`}
+                disabled={busy}
+                onclick={() =>
+                  armConfirm(`commit-force-${selectedActiveSeq}`, () =>
+                    act(`/api/batch/commit?seq=${selectedActiveSeq}`, `已强制提交 Batch #${selectedActiveSeq}`)
+                  )}
+              >
+                {confirmKey === `commit-force-${selectedActiveSeq}` ? '确认强制 Commit 本批?' : `强制 Commit #${selectedActiveSeq}`}
               </button>
               <button
                 class="btn-danger"
-                class:armed={confirmKey === 'rollback'}
+                class:armed={confirmKey === `rollback-${selectedActiveSeq}`}
                 disabled={busy}
                 onclick={() =>
-                  armConfirm('rollback', () =>
-                    act('/api/batch/rollback', '已回滚当前批次并保留审计记录')
+                  armConfirm(`rollback-${selectedActiveSeq}`, () =>
+                    act(`/api/batch/rollback?seq=${selectedActiveSeq}`, `已回滚 Batch #${selectedActiveSeq}`)
                   )}
               >
-                {confirmKey === 'rollback' ? '确认回滚?' : '回滚批次'}
+                {confirmKey === `rollback-${selectedActiveSeq}` ? '确认回滚本批?' : `回滚 #${selectedActiveSeq}`}
               </button>
             {/if}
           </div>
         </div>
 
-        {#if activeItems.length > 0 && batchBytesTotal > 0}
+        {#if viewItems.length > 0 && viewBytesTotal > 0}
           <div class="vol-progress" title="按体积比例: 绿=已释放 / 橙=已拉取 / 蓝=待拉取">
-            <div class="green-bg" style={`width:${(freedBytes / batchBytesTotal) * 100}%`}></div>
-            <div class="peach-bg" style={`width:${(pulledBytes / batchBytesTotal) * 100}%`}></div>
+            <div class="green-bg" style={`width:${(viewFreedBytes / viewBytesTotal) * 100}%`}></div>
+            <div class="peach-bg" style={`width:${(viewPulledBytes / viewBytesTotal) * 100}%`}></div>
           </div>
 
           <div class="filter-bar">
             <div class="tabs">
               <button class="btn-ghost" onclick={togglePreview}>
-                {previewExpanded ? '▾ 收起预览' : `▸ 展开预览 (${activeItems.length})`}
+                {previewExpanded ? '▾ 收起预览' : `▸ 展开预览 (${viewItems.length})`}
               </button>
               {#if previewExpanded}
                 {#each [['ALL', '全部'], ['QUEUED', '待拉取'], ['PULLED', '已拉取'], ['FREED_ON_PIXEL', '已释放'], ['LIVE', '实况'], ['VIDEO', '仅视频']] as [k, label]}
@@ -1076,19 +1143,21 @@
 
           {#if previewExpanded}
             <div class="thumb-grid">
-              {#each pagedItems as item (item.id)}
+              {#each pagedItems as item (item.row_id)}
                 <div
                   class="thumb"
                   class:pulled={item.state === 'PULLED'}
                   class:freed={item.state === 'FREED_ON_PIXEL'}
                 >
-                  <button class="thumb-open" onclick={() => openPreview(item)} title={`预览 ${item.original_name}`}>
+                  <button class="thumb-open" onclick={() => openPreview(item)} title={`预览 ${item.original_name} (#${item.batch_seq})`}>
                     <img src={withUser(`/api/assets/${item.id}/thumbnail`)} alt={item.original_name} loading="lazy" />
                   </button>
                   {#if item.is_live}
                     <span class="badge-tl live-pill mono">LIVE</span>
                   {:else if item.visibility === 'locked'}
                     <span class="badge-tl lock-pill mono">LOCK</span>
+                  {:else if selectedActiveSeq === 0 && activeBatches.length > 1}
+                    <span class="badge-tl seq-pill mono">#{item.batch_seq}</span>
                   {/if}
                   <button
                     class="skip-btn"
@@ -1132,7 +1201,7 @@
         <div class="ap-grid">
           <label class="toggle"><input type="checkbox" bind:checked={apDraft.enabled} /><span>启用定时巡航</span></label>
           <label class="toggle"><input type="checkbox" bind:checked={apDraft.auto_commit_freed} /><span>自动提交 FREED_ON_PIXEL</span></label>
-          <label class="toggle"><input type="checkbox" bind:checked={apDraft.auto_next_batch} /><span>空闲时自动锁定下一批</span></label>
+          <label class="toggle"><input type="checkbox" bind:checked={apDraft.auto_next_batch} /><span>完全空闲时自动锁定下一批</span></label>
           <label class="num-in"><span>周期(分)</span><input type="number" min="5" bind:value={apDraft.interval_minutes} /></label>
           <label class="num-in"><span>窗口(时)</span><input type="number" min="0" max="23" bind:value={apDraft.window_start_hour} /><span>-</span><input type="number" min="0" max="23" bind:value={apDraft.window_end_hour} /></label>
           <div class="actions">
@@ -1417,11 +1486,12 @@
   .top-actions { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
   .mode-on { border-color: var(--teal); color: var(--teal); }
 
-  .user-tabs, .theme-group, .win-tabs { display: inline-flex; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; background: var(--well); padding: 2px; gap: 2px; }
+  .user-tabs, .theme-group, .win-tabs { display: inline-flex; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; background: var(--well); padding: 2px; gap: 2px; flex-wrap: wrap; }
   .user-tabs button, .theme-group button, .win-tabs button { border: 0; border-radius: 4px; padding: 3px 9px; font-size: 11px; font-weight: 600; background: transparent; color: var(--text); opacity: 0.65; }
   .user-tabs button:hover, .theme-group button:hover, .win-tabs button:hover { opacity: 1; }
   .user-tabs button.active, .theme-group button.active, .win-tabs button.active { background: var(--mauve); color: var(--on-accent); opacity: 1; font-weight: 800; box-shadow: 0 1px 4px rgba(0, 0, 0, 0.25); }
 
+  .active-batch-strip { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 8px; flex-wrap: wrap; }
   .win-bar { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px; flex-wrap: wrap; }
   .custom-win { display: flex; align-items: center; gap: 4px; font-size: 11px; color: var(--muted); }
   .custom-win input { width: 58px; padding: 3px 5px; background: var(--well); border: 1px solid var(--border); color: var(--text); border-radius: 4px; font-size: 11px; }
@@ -1561,6 +1631,7 @@
   .mini-tag { padding: 1px 5px; border-radius: 3px; font-size: 10px; font-weight: 700; margin-left: 5px; }
   .live-pill { background: rgba(198, 160, 246, 0.25); color: var(--mauve); }
   .lock-pill { background: rgba(237, 135, 150, 0.25); color: var(--red); }
+  .seq-pill { background: rgba(139, 213, 202, 0.88); color: #181926; }
   .badge-tl.live-pill { background: rgba(198, 160, 246, 0.9); color: #181926; }
   .badge-tl.lock-pill { background: rgba(237, 135, 150, 0.9); color: #181926; }
 

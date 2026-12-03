@@ -31,7 +31,10 @@ const (
 	StateReverted     = "REVERTED"
 )
 
-const statsCacheTTL = 5 * time.Minute
+const (
+	statsCacheTTL         = 5 * time.Minute
+	maxPixelResidentBytes = int64(85) * 1024 * 1024 * 1024 // 128GB 手机最大安全驻留水位 85 GiB
+)
 
 type RelayLimits struct {
 	Mode          string `json:"mode"` // size | count | both
@@ -139,6 +142,7 @@ type StatusSnapshot struct {
 	SyncedBytes        int64             `json:"synced_bytes"`
 	QueuedBytes        int64             `json:"queued_bytes"`
 	PendingBytes       int64             `json:"pending_bytes"`
+	ResidentCapGB      int64             `json:"resident_cap_gb"`
 	LimitMode          string            `json:"limit_mode"`
 	MaxBatchGB         int64             `json:"max_batch_gb"`
 	MaxBatchCount      int               `json:"max_batch_count"`
@@ -153,7 +157,7 @@ type StatusSnapshot struct {
 	Daily              []DailyThroughput `json:"daily"`
 	Live               LiveMetrics       `json:"live"`
 	Autopilot          AutopilotConfig   `json:"autopilot"`
-	CurrentBatch       *BatchLease       `json:"current_batch"`
+	ActiveBatches      []BatchLease      `json:"active_batches"`
 	Batches            []BatchSummary    `json:"batches"`
 	RecentEvents       []AuditEvent      `json:"recent_events"`
 }
@@ -321,8 +325,8 @@ func BuildGlobalOverview(ctx context.Context, ordered []*RelayManager, meter *Ba
 		ov.PendingBytes += s.PendingBytes + s.QueuedBytes
 
 		activeN := 0
-		if s.CurrentBatch != nil {
-			for _, it := range s.CurrentBatch.Items {
+		for _, b := range s.ActiveBatches {
+			for _, it := range b.Items {
 				if it.State == StateQueued || it.State == StatePulled || it.State == StateFreedOnPixel {
 					activeN++
 				}
@@ -435,7 +439,7 @@ func (m *RelayManager) Status(ctx context.Context, forceRefresh bool, window str
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
-	curBatch, err := m.loadActiveBatchLocked()
+	activeBatches, err := m.loadActiveBatchesLocked()
 	if err != nil {
 		return nil, err
 	}
@@ -466,6 +470,7 @@ func (m *RelayManager) Status(ctx context.Context, forceRefresh bool, window str
 		SyncedBytes:        c.synced.Bytes,
 		QueuedBytes:        c.queued.Bytes,
 		PendingBytes:       c.pending.Bytes,
+		ResidentCapGB:      maxPixelResidentBytes / (1024 * 1024 * 1024),
 		LimitMode:          m.limits.Mode,
 		MaxBatchGB:         m.limits.MaxBatchGB,
 		MaxBatchCount:      m.limits.MaxBatchCount,
@@ -481,13 +486,13 @@ func (m *RelayManager) Status(ctx context.Context, forceRefresh bool, window str
 			VideosSynced:  c.synced.Videos,
 			VideosPending: c.pending.Videos + c.queued.Videos,
 		},
-		Yearly:       yearly,
-		Daily:        daily,
-		Live:         m.meter.Snapshot(window, customMin, m.db),
-		Autopilot:    m.autopilot,
-		CurrentBatch: curBatch,
-		Batches:      batches,
-		RecentEvents: events,
+		Yearly:        yearly,
+		Daily:         daily,
+		Live:          m.meter.Snapshot(window, customMin, m.db),
+		Autopilot:     m.autopilot,
+		ActiveBatches: activeBatches,
+		Batches:       batches,
+		RecentEvents:  events,
 	}, nil
 }
 
@@ -515,28 +520,34 @@ func (m *RelayManager) UpdateLimits(in RelayLimits) error {
 	return nil
 }
 
-func (m *RelayManager) loadActiveBatchLocked() (*BatchLease, error) {
-	var seq int64
-	var status, actor, createdAt string
-	err := m.db.QueryRow(`SELECT seq, status, actor, created_at FROM batches WHERE user_slug = ? AND status = 'ACTIVE' ORDER BY seq DESC LIMIT 1`, m.slug).
-		Scan(&seq, &status, &actor, &createdAt)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
-	}
+func (m *RelayManager) loadActiveBatchesLocked() ([]BatchLease, error) {
+	rows, err := m.db.Query(`SELECT seq, status, actor, created_at FROM batches WHERE user_slug = ? AND status = 'ACTIVE' ORDER BY seq ASC`, m.slug)
 	if err != nil {
 		return nil, err
 	}
-	items, err := m.queryBatchItemsLocked(seq)
-	if err != nil {
+	headers := make([]BatchLease, 0)
+	for rows.Next() {
+		var b BatchLease
+		if err := rows.Scan(&b.BatchSeq, &b.Status, &b.Actor, &b.CreatedAt); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		headers = append(headers, b)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	return &BatchLease{
-		BatchSeq:  seq,
-		Status:    status,
-		Actor:     actor,
-		CreatedAt: createdAt,
-		Items:     items,
-	}, nil
+
+	// 注意 SetMaxOpenConns(1)：必须在关闭 rows 后再依次查询子明细，防止连接死锁
+	for i := range headers {
+		items, err := m.queryBatchItemsLocked(headers[i].BatchSeq)
+		if err != nil {
+			return nil, err
+		}
+		headers[i].Items = items
+	}
+	return headers, nil
 }
 
 func (m *RelayManager) queryBatchItemsLocked(batchSeq int64) ([]RelayItem, error) {
@@ -709,25 +720,42 @@ func (m *RelayManager) NextBatch(ctx context.Context, actor string) (*BatchLease
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	cur, err := m.loadActiveBatchLocked()
-	if err != nil {
+	// 护栏 1：若还有尚未拉取完成的 QUEUED 项，先拉完再锁下一批
+	var queuedLeft int
+	if err := m.db.QueryRow(`
+		SELECT COUNT(*) FROM batch_items i
+		INNER JOIN batches b ON b.seq = i.batch_seq
+		WHERE i.user_slug = ? AND b.status = 'ACTIVE' AND i.state = 'QUEUED'`, m.slug).Scan(&queuedLeft); err != nil {
 		return nil, err
 	}
-	if cur != nil && len(cur.Items) > 0 {
-		return nil, errors.New("当前仍有未结束的批次，请先 Commit 或 Rollback")
+	if queuedLeft > 0 {
+		return nil, fmt.Errorf("当前仍有 %d 项处于待拉取(QUEUED)状态，请先用 RoundSync 拉取后再锁下一批", queuedLeft)
+	}
+
+	// 护栏 2：检查跨活跃批次驻留在手机上的总字节数（防止塞爆 128GB 手机）
+	var residentBytes int64
+	if err := m.db.QueryRow(`
+		SELECT COALESCE(SUM(i.size_bytes), 0) FROM batch_items i
+		INNER JOIN batches b ON b.seq = i.batch_seq
+		WHERE i.user_slug = ? AND b.status = 'ACTIVE' AND i.state IN ('QUEUED', 'PULLED')`, m.slug).Scan(&residentBytes); err != nil {
+		return nil, err
+	}
+	headroom := maxPixelResidentBytes - residentBytes
+	if headroom < 256*1024*1024 {
+		return nil, fmt.Errorf("手机端活跃未释放总体积已达 %.1f GiB (安全水位 %d GiB)，请先在 Google Photos 释放空间", float64(residentBytes)/(1024*1024*1024), maxPixelResidentBytes/(1024*1024*1024))
 	}
 
 	mode := m.limits.Mode
 	liveMode := m.limits.LivePhotoMode
 	incLocked := m.limits.IncludeLocked
-	maxBytes := m.limits.MaxBatchGB * 1024 * 1024 * 1024
+	maxBytes := min(m.limits.MaxBatchGB*1024*1024*1024, headroom)
 	maxCount := m.limits.MaxBatchCount
 	hitLimit := func(nextBytes int64, curCount int) bool {
 		switch mode {
 		case "size":
 			return nextBytes > maxBytes || curCount >= 50000
 		case "count":
-			return curCount >= maxCount
+			return nextBytes > headroom || curCount >= maxCount
 		default:
 			return nextBytes > maxBytes || curCount >= maxCount
 		}
@@ -752,7 +780,6 @@ func (m *RelayManager) NextBatch(ctx context.Context, actor string) (*BatchLease
 			if a.IsTrashed || a.IsOffline || a.OwnerID != m.user.ID {
 				continue
 			}
-			// 永远过滤实况伴生隐藏 .MOV（由主图 livePhotoVideoId 统一接管）
 			if a.Visibility == "hidden" {
 				continue
 			}
@@ -776,7 +803,6 @@ func (m *RelayManager) NextBatch(ctx context.Context, actor string) (*BatchLease
 				}
 			}
 
-			// 若为 pair 模式，预取伴生 MOV 大小一起计入批次体积
 			var movSize int64
 			if isLive && liveMode == "pair" {
 				if headSz, err := m.immich.HeadAssetOriginalSize(ctx, liveID); err == nil {
@@ -895,35 +921,58 @@ done:
 
 	insertAudit(m.db, m.slug, "BATCH_CREATED", actor, seq, "", fmt.Sprintf("%d items, %d bytes (mode=%s, live=%s)", len(items), totalBytes, mode, liveMode))
 	m.invalidateCacheLocked()
-	return m.loadActiveBatchLocked()
+
+	loaded, err := m.queryBatchItemsLocked(seq)
+	if err != nil {
+		return nil, err
+	}
+	return &BatchLease{BatchSeq: seq, Status: "ACTIVE", Actor: actor, CreatedAt: ts, Items: loaded}, nil
 }
 
-func (m *RelayManager) CommitBatch(ctx context.Context, onlyFreed bool, actor string) (int, error) {
+// CommitBatch batchSeq==0 时跨所有活跃批次提交 FREED_ON_PIXEL；指定 batchSeq>0 时提交该特定批次
+func (m *RelayManager) CommitBatch(ctx context.Context, batchSeq int64, onlyFreed bool, actor string) (int, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	cur, err := m.loadActiveBatchLocked()
-	if err != nil || cur == nil {
+	batches, err := m.loadActiveBatchesLocked()
+	if err != nil || len(batches) == 0 {
 		return 0, err
 	}
 
-	var targetIDs []string
-	var remainCount int
-	for _, it := range cur.Items {
-		switch it.State {
-		case StateFreedOnPixel:
-			targetIDs = append(targetIDs, it.ID)
-		case StateQueued, StatePulled:
-			if !onlyFreed {
-				targetIDs = append(targetIDs, it.ID)
-			} else {
-				remainCount++
+	type commitTarget struct {
+		seq int64
+		id  string
+	}
+	var targets []commitTarget
+	remainBySeq := make(map[int64]int)
+
+	for _, b := range batches {
+		if batchSeq > 0 && b.BatchSeq != batchSeq {
+			continue
+		}
+		for _, it := range b.Items {
+			switch it.State {
+			case StateFreedOnPixel:
+				targets = append(targets, commitTarget{seq: b.BatchSeq, id: it.ID})
+			case StateQueued, StatePulled:
+				if !onlyFreed {
+					targets = append(targets, commitTarget{seq: b.BatchSeq, id: it.ID})
+				} else {
+					remainBySeq[b.BatchSeq]++
+				}
 			}
 		}
 	}
 
-	if len(targetIDs) == 0 {
+	if len(targets) == 0 {
 		return 0, nil
+	}
+
+	targetIDs := make([]string, len(targets))
+	touchedSeqs := make(map[int64]struct{})
+	for i, t := range targets {
+		targetIDs[i] = t.id
+		touchedSeqs[t.seq] = struct{}{}
 	}
 
 	if err := m.immich.TagAssets(ctx, m.syncedTag.ID, targetIDs); err != nil {
@@ -943,8 +992,8 @@ func (m *RelayManager) CommitBatch(ctx context.Context, onlyFreed bool, actor st
 		_ = tx.Rollback()
 		return 0, err
 	}
-	for _, id := range targetIDs {
-		if _, err := stmt.Exec(StateSynced, ts, m.slug, cur.BatchSeq, id); err != nil {
+	for _, t := range targets {
+		if _, err := stmt.Exec(StateSynced, ts, m.slug, t.seq, t.id); err != nil {
 			stmt.Close()
 			_ = tx.Rollback()
 			return 0, err
@@ -952,35 +1001,49 @@ func (m *RelayManager) CommitBatch(ctx context.Context, onlyFreed bool, actor st
 	}
 	stmt.Close()
 
-	action := "BATCH_COMMITTED"
-	if remainCount == 0 {
-		if _, err := tx.Exec(`UPDATE batches SET status = 'COMMITTED', committed_at = ? WHERE seq = ?`, ts, cur.BatchSeq); err != nil {
-			_ = tx.Rollback()
-			return 0, err
+	for seq := range touchedSeqs {
+		if remainBySeq[seq] == 0 {
+			if _, err := tx.Exec(`UPDATE batches SET status = 'COMMITTED', committed_at = ? WHERE seq = ?`, ts, seq); err != nil {
+				_ = tx.Rollback()
+				return 0, err
+			}
+			insertAudit(m.db, m.slug, "BATCH_COMMITTED", actor, seq, "", fmt.Sprintf("batch #%d fully committed", seq))
+		} else {
+			insertAudit(m.db, m.slug, "BATCH_PARTIAL_COMMITTED", actor, seq, "", fmt.Sprintf("batch #%d partial committed (%d left)", seq, remainBySeq[seq]))
 		}
-	} else {
-		action = "BATCH_PARTIAL_COMMITTED"
 	}
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
 
-	insertAudit(m.db, m.slug, action, actor, cur.BatchSeq, "", fmt.Sprintf("committed %d items (onlyFreed=%v)", len(targetIDs), onlyFreed))
 	m.invalidateCacheLocked()
-	return len(targetIDs), nil
+	return len(targets), nil
 }
 
-func (m *RelayManager) RollbackBatch(ctx context.Context, actor string) (int, error) {
+func (m *RelayManager) RollbackBatch(ctx context.Context, batchSeq int64, actor string) (int, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	cur, err := m.loadActiveBatchLocked()
-	if err != nil || cur == nil {
+	batches, err := m.loadActiveBatchesLocked()
+	if err != nil || len(batches) == 0 {
 		return 0, err
 	}
 
+	var target *BatchLease
+	for i := range batches {
+		if batchSeq == 0 || batches[i].BatchSeq == batchSeq {
+			target = &batches[i]
+			if batchSeq > 0 {
+				break
+			}
+		}
+	}
+	if target == nil {
+		return 0, errors.New("未找到可回滚的活跃批次")
+	}
+
 	var rollbackIDs []string
-	for _, it := range cur.Items {
+	for _, it := range target.Items {
 		if it.State == StateQueued || it.State == StatePulled || it.State == StateFreedOnPixel {
 			rollbackIDs = append(rollbackIDs, it.ID)
 		}
@@ -992,14 +1055,14 @@ func (m *RelayManager) RollbackBatch(ctx context.Context, actor string) (int, er
 	}
 
 	ts := nowStr()
-	if _, err := m.db.Exec(`UPDATE batch_items SET state = ? WHERE user_slug = ? AND batch_seq = ? AND state IN ('QUEUED','PULLED','FREED_ON_PIXEL')`, StateRolledBack, m.slug, cur.BatchSeq); err != nil {
+	if _, err := m.db.Exec(`UPDATE batch_items SET state = ? WHERE user_slug = ? AND batch_seq = ? AND state IN ('QUEUED','PULLED','FREED_ON_PIXEL')`, StateRolledBack, m.slug, target.BatchSeq); err != nil {
 		return 0, err
 	}
-	if _, err := m.db.Exec(`UPDATE batches SET status = 'ROLLED_BACK', committed_at = ? WHERE seq = ?`, ts, cur.BatchSeq); err != nil {
+	if _, err := m.db.Exec(`UPDATE batches SET status = 'ROLLED_BACK', committed_at = ? WHERE seq = ?`, ts, target.BatchSeq); err != nil {
 		return 0, err
 	}
 
-	insertAudit(m.db, m.slug, "BATCH_ROLLED_BACK", actor, cur.BatchSeq, "", fmt.Sprintf("rolled back %d items", len(rollbackIDs)))
+	insertAudit(m.db, m.slug, "BATCH_ROLLED_BACK", actor, target.BatchSeq, "", fmt.Sprintf("rolled back %d items", len(rollbackIDs)))
 	m.invalidateCacheLocked()
 	return len(rollbackIDs), nil
 }
@@ -1065,20 +1128,22 @@ func (m *RelayManager) SkipAsset(ctx context.Context, assetID, actor string) err
 	}
 	_ = m.immich.UntagAssets(ctx, m.queuedTag.ID, []string{assetID})
 
-	cur, err := m.loadActiveBatchLocked()
-	if err != nil {
-		return err
-	}
-	if cur != nil {
-		if _, err := m.db.Exec(`UPDATE batch_items SET state = ? WHERE user_slug = ? AND batch_seq = ? AND asset_id = ?`, StateSkipped, m.slug, cur.BatchSeq, assetID); err != nil {
+	var batchSeq int64
+	err := m.db.QueryRow(`
+		SELECT i.batch_seq FROM batch_items i
+		INNER JOIN batches b ON b.seq = i.batch_seq
+		WHERE i.user_slug = ? AND i.asset_id = ? AND b.status = 'ACTIVE' AND i.state IN ('QUEUED','PULLED','FREED_ON_PIXEL')
+		LIMIT 1`, m.slug, assetID).Scan(&batchSeq)
+	if err == nil {
+		if _, err := m.db.Exec(`UPDATE batch_items SET state = ? WHERE user_slug = ? AND batch_seq = ? AND asset_id = ?`, StateSkipped, m.slug, batchSeq, assetID); err != nil {
 			return err
 		}
 		var left int
-		_ = m.db.QueryRow(`SELECT COUNT(*) FROM batch_items WHERE batch_seq = ? AND state IN ('QUEUED','PULLED','FREED_ON_PIXEL')`, cur.BatchSeq).Scan(&left)
+		_ = m.db.QueryRow(`SELECT COUNT(*) FROM batch_items WHERE batch_seq = ? AND state IN ('QUEUED','PULLED','FREED_ON_PIXEL')`, batchSeq).Scan(&left)
 		if left == 0 {
-			_, _ = m.db.Exec(`UPDATE batches SET status = 'COMMITTED', committed_at = ? WHERE seq = ?`, nowStr(), cur.BatchSeq)
+			_, _ = m.db.Exec(`UPDATE batches SET status = 'COMMITTED', committed_at = ? WHERE seq = ?`, nowStr(), batchSeq)
 		}
-		insertAudit(m.db, m.slug, "ASSET_SKIPPED", actor, cur.BatchSeq, assetID, "marked gphotos-skip")
+		insertAudit(m.db, m.slug, "ASSET_SKIPPED", actor, batchSeq, assetID, "marked gphotos-skip")
 	}
 	m.invalidateCacheLocked()
 	return nil
@@ -1097,17 +1162,35 @@ func (m *RelayManager) UnskipAsset(ctx context.Context, assetID, actor string) e
 	return nil
 }
 
+// WebDAV 统一池：返回所有 ACTIVE 批次里的 QUEUED 和 PULLED 资产
 func (m *RelayManager) ListActiveDAVItems() []RelayItem {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
-	cur, err := m.loadActiveBatchLocked()
-	if err != nil || cur == nil {
+	rows, err := m.db.Query(`
+		SELECT i.row_id, i.batch_seq, i.asset_id, i.virtual_name, i.original_name, i.media_type,
+		       i.visibility, i.live_video_id, i.is_live,
+		       i.size_bytes, i.file_created_at, i.state, i.queued_at, i.pulled_at, i.freed_at, i.synced_at
+		FROM batch_items i
+		INNER JOIN batches b ON b.seq = i.batch_seq
+		WHERE i.user_slug = ? AND b.status = 'ACTIVE' AND i.state IN ('QUEUED', 'PULLED')
+		ORDER BY i.row_id ASC`, m.slug)
+	if err != nil {
 		return nil
 	}
+	defer rows.Close()
+
 	out := make([]RelayItem, 0)
-	for _, it := range cur.Items {
-		if it.State == StateQueued || it.State == StatePulled {
+	for rows.Next() {
+		var it RelayItem
+		var isLiveInt int
+		if err := rows.Scan(
+			&it.RowID, &it.BatchSeq, &it.ID, &it.VirtualName, &it.OriginalName,
+			&it.Type, &it.Visibility, &it.LiveVideoID, &isLiveInt,
+			&it.Size, &it.FileCreatedAt, &it.State,
+			&it.QueuedAt, &it.PulledAt, &it.FreedAt, &it.SyncedAt,
+		); err == nil {
+			it.IsLive = isLiveInt != 0
 			out = append(out, it)
 		}
 	}
@@ -1118,16 +1201,26 @@ func (m *RelayManager) FindActiveDAVItem(name string) (RelayItem, bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
-	cur, err := m.loadActiveBatchLocked()
-	if err != nil || cur == nil {
+	var it RelayItem
+	var isLiveInt int
+	err := m.db.QueryRow(`
+		SELECT i.row_id, i.batch_seq, i.asset_id, i.virtual_name, i.original_name, i.media_type,
+		       i.visibility, i.live_video_id, i.is_live,
+		       i.size_bytes, i.file_created_at, i.state, i.queued_at, i.pulled_at, i.freed_at, i.synced_at
+		FROM batch_items i
+		INNER JOIN batches b ON b.seq = i.batch_seq
+		WHERE i.user_slug = ? AND b.status = 'ACTIVE' AND i.virtual_name = ? AND i.state IN ('QUEUED', 'PULLED')
+		LIMIT 1`, m.slug, name).Scan(
+		&it.RowID, &it.BatchSeq, &it.ID, &it.VirtualName, &it.OriginalName,
+		&it.Type, &it.Visibility, &it.LiveVideoID, &isLiveInt,
+		&it.Size, &it.FileCreatedAt, &it.State,
+		&it.QueuedAt, &it.PulledAt, &it.FreedAt, &it.SyncedAt,
+	)
+	if err != nil {
 		return RelayItem{}, false
 	}
-	for _, it := range cur.Items {
-		if it.VirtualName == name && (it.State == StateQueued || it.State == StatePulled) {
-			return it, true
-		}
-	}
-	return RelayItem{}, false
+	it.IsLive = isLiveInt != 0
+	return it, true
 }
 
 func (m *RelayManager) MarkPulled(batchSeq int64, assetID string) {
@@ -1143,28 +1236,37 @@ func (m *RelayManager) MarkFreedByDAVName(name string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	cur, err := m.loadActiveBatchLocked()
-	if err != nil || cur == nil {
+	var (
+		batchSeq int64
+		assetID  string
+		origName string
+		state    string
+	)
+	err := m.db.QueryRow(`
+		SELECT i.batch_seq, i.asset_id, i.original_name, i.state
+		FROM batch_items i
+		INNER JOIN batches b ON b.seq = i.batch_seq
+		WHERE i.user_slug = ? AND b.status = 'ACTIVE' AND i.virtual_name = ?
+		LIMIT 1`, m.slug, name).Scan(&batchSeq, &assetID, &origName, &state)
+	if errors.Is(err, sql.ErrNoRows) {
 		return os.ErrNotExist
 	}
-	for _, it := range cur.Items {
-		if it.VirtualName == name {
-			if it.State != StatePulled && it.State != StateFreedOnPixel {
-				return os.ErrPermission
-			}
-			if it.State == StatePulled {
-				if _, err := m.db.Exec(
-					`UPDATE batch_items SET state = ?, freed_at = ? WHERE user_slug = ? AND batch_seq = ? AND asset_id = ?`,
-					StateFreedOnPixel, nowStr(), m.slug, cur.BatchSeq, it.ID,
-				); err != nil {
-					return err
-				}
-				insertAudit(m.db, m.slug, "ASSET_FREED", "webdav", cur.BatchSeq, it.ID, it.OriginalName)
-			}
-			return nil
-		}
+	if err != nil {
+		return err
 	}
-	return os.ErrNotExist
+	if state != StatePulled && state != StateFreedOnPixel {
+		return os.ErrPermission
+	}
+	if state == StatePulled {
+		if _, err := m.db.Exec(
+			`UPDATE batch_items SET state = ?, freed_at = ? WHERE user_slug = ? AND batch_seq = ? AND asset_id = ?`,
+			StateFreedOnPixel, nowStr(), m.slug, batchSeq, assetID,
+		); err != nil {
+			return err
+		}
+		insertAudit(m.db, m.slug, "ASSET_FREED", "webdav", batchSeq, assetID, origName)
+	}
+	return nil
 }
 
 func (m *RelayManager) UpdateAutopilot(cfg AutopilotConfig) error {
@@ -1210,7 +1312,7 @@ func (m *RelayManager) RunAutopilotCycle(ctx context.Context, force bool) (strin
 
 	var msgs []string
 	if ap.AutoCommitFreed {
-		if n, err := m.CommitBatch(ctx, true, "autopilot"); err != nil {
+		if n, err := m.CommitBatch(ctx, 0, true, "autopilot"); err != nil {
 			m.recordAutopilotRun("commit err: " + err.Error())
 			m.notifyWebhook("autopilot_error", err.Error())
 			return "", err
@@ -1220,10 +1322,11 @@ func (m *RelayManager) RunAutopilotCycle(ctx context.Context, force bool) (strin
 	}
 
 	if ap.AutoNextBatch {
+		// 无人值守巡航保持保守：仅在无任何活跃批次时才自动锁定下一批
 		m.mu.RLock()
-		cur, _ := m.loadActiveBatchLocked()
+		actives, _ := m.loadActiveBatchesLocked()
 		m.mu.RUnlock()
-		if cur == nil {
+		if len(actives) == 0 {
 			b, err := m.NextBatch(ctx, "autopilot")
 			if err != nil {
 				m.recordAutopilotRun("next batch err: " + err.Error())
