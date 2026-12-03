@@ -1020,6 +1020,164 @@ func (m *RelayManager) CommitBatch(ctx context.Context, batchSeq int64, onlyFree
 	return len(targets), nil
 }
 
+// CommitSelected 仅提交用户手动挑选的特定 assetIDs，其余资产继续留在原活跃批次中
+func (m *RelayManager) CommitSelected(ctx context.Context, assetIDs []string, actor string) (int, error) {
+	if len(assetIDs) == 0 {
+		return 0, nil
+	}
+	want := make(map[string]bool, len(assetIDs))
+	for _, id := range assetIDs {
+		if id != "" {
+			want[id] = true
+		}
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	batches, err := m.loadActiveBatchesLocked()
+	if err != nil || len(batches) == 0 {
+		return 0, err
+	}
+
+	type commitTarget struct {
+		seq int64
+		id  string
+	}
+	var targets []commitTarget
+	remainBySeq := make(map[int64]int)
+	touchedSeqs := make(map[int64]struct{})
+
+	for _, b := range batches {
+		for _, it := range b.Items {
+			if it.State != StateQueued && it.State != StatePulled && it.State != StateFreedOnPixel {
+				continue
+			}
+			if want[it.ID] {
+				targets = append(targets, commitTarget{seq: b.BatchSeq, id: it.ID})
+				touchedSeqs[b.BatchSeq] = struct{}{}
+			} else {
+				remainBySeq[b.BatchSeq]++
+			}
+		}
+	}
+
+	if len(targets) == 0 {
+		return 0, nil
+	}
+
+	targetIDs := make([]string, len(targets))
+	for i, t := range targets {
+		targetIDs[i] = t.id
+	}
+
+	if err := m.immich.TagAssets(ctx, m.syncedTag.ID, targetIDs); err != nil {
+		return 0, fmt.Errorf("打标 gphotos-synced 失败: %w", err)
+	}
+	if err := m.immich.UntagAssets(ctx, m.queuedTag.ID, targetIDs); err != nil {
+		return 0, fmt.Errorf("移除 gphotos-queued 失败: %w", err)
+	}
+
+	ts := nowStr()
+	tx, err := m.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	stmt, err := tx.Prepare(`UPDATE batch_items SET state = ?, synced_at = ? WHERE user_slug = ? AND batch_seq = ? AND asset_id = ?`)
+	if err != nil {
+		_ = tx.Rollback()
+		return 0, err
+	}
+	for _, t := range targets {
+		if _, err := stmt.Exec(StateSynced, ts, m.slug, t.seq, t.id); err != nil {
+			stmt.Close()
+			_ = tx.Rollback()
+			return 0, err
+		}
+	}
+	stmt.Close()
+
+	for seq := range touchedSeqs {
+		if remainBySeq[seq] == 0 {
+			if _, err := tx.Exec(`UPDATE batches SET status = 'COMMITTED', committed_at = ? WHERE seq = ?`, ts, seq); err != nil {
+				_ = tx.Rollback()
+				return 0, err
+			}
+			insertAudit(m.db, m.slug, "BATCH_COMMITTED", actor, seq, "", fmt.Sprintf("batch #%d fully committed via selection", seq))
+		} else {
+			insertAudit(m.db, m.slug, "BATCH_PARTIAL_COMMITTED", actor, seq, "", fmt.Sprintf("batch #%d selected commit (%d left)", seq, remainBySeq[seq]))
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+
+	m.invalidateCacheLocked()
+	return len(targets), nil
+}
+
+// SkipBatchAssets 批量将挑选的资产永久跳过 (gphotos-skip)
+func (m *RelayManager) SkipBatchAssets(ctx context.Context, assetIDs []string, actor string) (int, error) {
+	if len(assetIDs) == 0 {
+		return 0, nil
+	}
+	want := make(map[string]bool, len(assetIDs))
+	for _, id := range assetIDs {
+		if id != "" {
+			want[id] = true
+		}
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	batches, err := m.loadActiveBatchesLocked()
+	if err != nil || len(batches) == 0 {
+		return 0, err
+	}
+
+	var targetIDs []string
+	touchedSeqs := make(map[int64]struct{})
+	remainBySeq := make(map[int64]int)
+
+	for _, b := range batches {
+		for _, it := range b.Items {
+			if it.State != StateQueued && it.State != StatePulled && it.State != StateFreedOnPixel {
+				continue
+			}
+			if want[it.ID] {
+				targetIDs = append(targetIDs, it.ID)
+				touchedSeqs[b.BatchSeq] = struct{}{}
+			} else {
+				remainBySeq[b.BatchSeq]++
+			}
+		}
+	}
+
+	if len(targetIDs) == 0 {
+		return 0, nil
+	}
+
+	if err := m.immich.TagAssets(ctx, m.skipTag.ID, targetIDs); err != nil {
+		return 0, err
+	}
+	_ = m.immich.UntagAssets(ctx, m.queuedTag.ID, targetIDs)
+
+	ts := nowStr()
+	for seq := range touchedSeqs {
+		for _, id := range targetIDs {
+			_, _ = m.db.Exec(`UPDATE batch_items SET state = ? WHERE user_slug = ? AND batch_seq = ? AND asset_id = ?`, StateSkipped, m.slug, seq, id)
+		}
+		if remainBySeq[seq] == 0 {
+			_, _ = m.db.Exec(`UPDATE batches SET status = 'COMMITTED', committed_at = ? WHERE seq = ?`, ts, seq)
+		}
+		insertAudit(m.db, m.slug, "ASSET_BATCH_SKIPPED", actor, seq, "", fmt.Sprintf("skipped %d items", len(targetIDs)))
+	}
+
+	m.invalidateCacheLocked()
+	return len(targetIDs), nil
+}
+
 func (m *RelayManager) RollbackBatch(ctx context.Context, batchSeq int64, actor string) (int, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1194,6 +1352,7 @@ func (m *RelayManager) ListActiveDAVItems() []RelayItem {
 			out = append(out, it)
 		}
 	}
+	_ = rows.Err()
 	return out
 }
 

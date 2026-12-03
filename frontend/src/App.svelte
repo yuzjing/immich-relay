@@ -194,6 +194,34 @@
   let previewExpanded = $state(
     typeof localStorage !== 'undefined' ? localStorage.getItem('relay_preview_open') !== '0' : true
   );
+  let selectMode = $state(false);
+  let selectedIDs = $state<string[]>([]);
+  const selectedSet = $derived(new Set(selectedIDs));
+
+  function toggleSelectMode() {
+    selectMode = !selectMode;
+    if (!selectMode) selectedIDs = [];
+  }
+
+  function toggleItemSelect(id: string) {
+    if (selectedSet.has(id)) {
+      selectedIDs = selectedIDs.filter((x) => x !== id);
+    } else {
+      selectedIDs = [...selectedIDs, id];
+    }
+  }
+
+  function selectAllPage() {
+    const next = new Set(selectedIDs);
+    for (const it of pagedItems) next.add(it.id);
+    selectedIDs = Array.from(next);
+  }
+
+  function selectAllFiltered() {
+    const next = new Set(selectedIDs);
+    for (const it of filteredBatchItems) next.add(it.id);
+    selectedIDs = Array.from(next);
+  }
   let batchFilter = $state<'ALL' | 'QUEUED' | 'PULLED' | 'FREED_ON_PIXEL' | 'VIDEO' | 'LIVE'>('ALL');
   let batchPage = $state(0);
   const PAGE_SIZE = 40;
@@ -571,6 +599,7 @@
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || '操作失败');
       notice = successText;
+      selectedIDs = [];
       await refreshAll(true);
       if (traceResults.length > 0 || traceState !== 'ALL') await runTrace();
     } catch (e) {
@@ -767,7 +796,7 @@
           <div class="kpi-val green">{status.synced_count.toLocaleString()}</div>
           <div class="kpi-foot mono">
             <span>图 {status.media.images_synced.toLocaleString()} · 视 {status.media.videos_synced.toLocaleString()}</span>
-            {#if status.synced_live_count > 0}<span class="micro-pill live-pill">实况 {status.synced_live_count}</span>{/if}
+            {#if status.synced_live_count > 0}<span class="micro-pill live-pill">iOS实况 {status.synced_live_count}</span>{/if}
           </div>
         </div>
 
@@ -779,7 +808,7 @@
           <div class="kpi-val peach">{allActiveItems.length.toLocaleString()}</div>
           <div class="kpi-foot mono">
             <span>图 {allActiveImages} · 视 {allActiveVideos}</span>
-            {#if allActiveLive > 0}<span class="micro-pill live-pill">实况 {allActiveLive}</span>{/if}
+            {#if allActiveLive > 0}<span class="micro-pill live-pill">iOS实况 {allActiveLive}</span>{/if}
             {#if allActiveItems.length > 0}<span class="muted">拉{allPulledCount}/释{allFreedCount}</span>{/if}
           </div>
         </div>
@@ -792,7 +821,7 @@
           <div class="kpi-val sky">{status.pending_count.toLocaleString()}</div>
           <div class="kpi-foot mono">
             <span>图 {status.media.images_pending.toLocaleString()} · 视 {status.media.videos_pending.toLocaleString()}</span>
-            {#if status.live_pending_count > 0}<span class="micro-pill live-pill">实况 {status.live_pending_count}</span>{/if}
+            {#if status.live_pending_count > 0}<span class="micro-pill live-pill">iOS实况 {status.live_pending_count}</span>{/if}
             {#if status.locked_pending_count > 0}<span class="micro-pill lock-pill">锁定 {status.locked_pending_count}</span>{/if}
             {#if status.skipped_count > 0}<span class="micro-pill skip-pill">跳过 {status.skipped_count}</span>{/if}
           </div>
@@ -979,10 +1008,12 @@
               <input type="number" min="10" max="50000" bind:value={limitCount} /><span>项</span>
             {/if}
 
-            <select bind:value={livePhotoMode} title="iPhone 实况处理策略">
-              <option value="skip_live">实况: 跳过留待最后</option>
-              <option value="still_only">实况: 仅传高清主图</option>
-              <option value="pair">实况: 成对双传(HEIC+MOV)</option>
+            <select
+              title="仅针对 iPhone 分体式实况 (HEIC+MOV)；Android 单文件动态照片始终原画同步"
+            >
+              <option value="skip_live">iOS实况(HEIC+MOV): 跳过留待最后</option>
+              <option value="still_only">iOS实况(HEIC+MOV): 仅传高清主图</option>
+              <option value="pair">iOS实况(HEIC+MOV): 成对双传</option>
             </select>
 
             <label class="toggle" title="勾选后将包含 Immich 已锁定文件夹(locked)的私密资产">
@@ -1037,7 +1068,7 @@
               {#if status.limit_mode === 'size'}{status.max_batch_gb} GiB
               {:else if status.limit_mode === 'count'}{status.max_batch_count} 项
               {:else}{status.max_batch_gb} GiB/{status.max_batch_count} 项{/if}
-              · 实况: {status.live_photo_mode} · 锁定箱: {status.include_locked ? '包含' : '跳过'}
+              · iOS实况: {status.live_photo_mode} · 锁定箱: {status.include_locked ? '包含' : '跳过'}
             {/if}
           </div>
 
@@ -1054,23 +1085,54 @@
                 : `锁定下一批 (${status.limit_mode === 'count' ? `${status.max_batch_count} 项` : `${status.max_batch_gb} GB`})`}
             </button>
 
-            {#if allFreedCount > 0 && selectedActiveSeq === 0}
+            {#if selectedIDs.length > 0}
               <button
                 class="btn-primary"
-                class:armed={confirmKey === 'commit-freed-all'}
+                class:armed={confirmKey === 'commit-selected'}
                 disabled={busy}
+                onclick={() =>
+                  armConfirm('commit-selected', () =>
+                    act('/api/batch/commit', `已部分提交选中的 ${selectedIDs.length} 项为 gphotos-synced`, {
+                      asset_ids: selectedIDs
+                    })
+                  )}
+              >
+                {confirmKey === 'commit-selected' ? `确认提交选中的 ${selectedIDs.length} 项?` : `提交选中 (${selectedIDs.length})`}
+              </button>
+              <button
+                class="btn-danger"
+                class:armed={confirmKey === 'skip-selected'}
+                disabled={busy}
+                onclick={() =>
+                  armConfirm('skip-selected', () =>
+                    act('/api/batch/skip', `已永久跳过选中的 ${selectedIDs.length} 项`, {
+                      asset_ids: selectedIDs
+                    })
+                  )}
+              >
+                {confirmKey === 'skip-selected' ? `确认永久跳过 ${selectedIDs.length} 项?` : `跳过选中 (${selectedIDs.length})`}
+              </button>
+            {/if}
+
+            <!-- 常显提交已释放按钮，数量为 0 时禁用提示 -->
+            {#if selectedActiveSeq === 0}
+              <button
+                class={allFreedCount > 0 ? 'btn-primary' : 'btn-ghost'}
+                class:armed={confirmKey === 'commit-freed-all'}
+                disabled={busy || allFreedCount === 0}
+                title="仅提交 Google Photos 释放空间后通过 RoundSync 回传确认的资产"
                 onclick={() =>
                   armConfirm('commit-freed-all', () =>
                     act('/api/batch/commit?mode=freed', `已提交全部活跃批次中 ${allFreedCount} 个已释放资产`)
                   )}
               >
-                {confirmKey === 'commit-freed-all' ? '确认提交全部已释放?' : `一键提交已释放 (${allFreedCount})`}
+                {confirmKey === 'commit-freed-all' ? '确认提交全部已释放?' : `提交已释放 (${allFreedCount})`}
               </button>
-            {:else if viewFreedCount > 0 && selectedActiveSeq > 0}
+            {:else}
               <button
-                class="btn-primary"
+                class={viewFreedCount > 0 ? 'btn-primary' : 'btn-ghost'}
                 class:armed={confirmKey === `commit-freed-${selectedActiveSeq}`}
-                disabled={busy}
+                disabled={busy || viewFreedCount === 0}
                 onclick={() =>
                   armConfirm(`commit-freed-${selectedActiveSeq}`, () =>
                     act(`/api/batch/commit?mode=freed&seq=${selectedActiveSeq}`, `已提交 #${selectedActiveSeq} 中 ${viewFreedCount} 个已释放资产`)
@@ -1119,7 +1181,7 @@
                 {previewExpanded ? '▾ 收起预览' : `▸ 展开预览 (${viewItems.length})`}
               </button>
               {#if previewExpanded}
-                {#each [['ALL', '全部'], ['QUEUED', '待拉取'], ['PULLED', '已拉取'], ['FREED_ON_PIXEL', '已释放'], ['LIVE', '实况'], ['VIDEO', '仅视频']] as [k, label]}
+                {#each [['ALL', '全部'], ['QUEUED', '待拉取'], ['PULLED', '已拉取'], ['FREED_ON_PIXEL', '已释放'], ['LIVE', 'iOS实况'], ['VIDEO', '仅视频']] as [k, label]}
                   <button
                     class:tab-on={batchFilter === k}
                     onclick={() => {
@@ -1130,6 +1192,17 @@
                     {label}
                   </button>
                 {/each}
+
+                <button class="btn-ghost" class:mode-on={selectMode} onclick={toggleSelectMode}>
+                  {selectMode ? `☑ 退出多选 (已选 ${selectedIDs.length})` : '☐ 多选部分Commit'}
+                </button>
+                {#if selectMode}
+                  <button class="btn-mini" onclick={selectAllPage}>全选本页</button>
+                  <button class="btn-mini" onclick={selectAllFiltered}>全选筛选({filteredBatchItems.length})</button>
+                  {#if selectedIDs.length > 0}
+                    <button class="btn-mini" onclick={() => (selectedIDs = [])}>清空</button>
+                  {/if}
+                {/if}
               {/if}
             </div>
             {#if previewExpanded}
@@ -1148,24 +1221,33 @@
                   class="thumb"
                   class:pulled={item.state === 'PULLED'}
                   class:freed={item.state === 'FREED_ON_PIXEL'}
+                  class:selected={selectedSet.has(item.id)}
                 >
-                  <button class="thumb-open" onclick={() => openPreview(item)} title={`预览 ${item.original_name} (#${item.batch_seq})`}>
+                  <button
+                    class="thumb-open"
+                    onclick={() => (selectMode ? toggleItemSelect(item.id) : openPreview(item))}
+                    title={selectMode ? '点击勾选/取消' : `预览 ${item.original_name} (#${item.batch_seq})`}
+                  >
                     <img src={withUser(`/api/assets/${item.id}/thumbnail`)} alt={item.original_name} loading="lazy" />
                   </button>
                   {#if item.is_live}
-                    <span class="badge-tl live-pill mono">LIVE</span>
+                    <span class="badge-tl live-pill mono">iOS LIVE</span>
                   {:else if item.visibility === 'locked'}
                     <span class="badge-tl lock-pill mono">LOCK</span>
                   {:else if selectedActiveSeq === 0 && activeBatches.length > 1}
                     <span class="badge-tl seq-pill mono">#{item.batch_seq}</span>
                   {/if}
-                  <button
-                    class="skip-btn"
-                    disabled={busy}
-                    onclick={() => act(`/api/assets/${item.id}/skip`, `已永久跳过 ${item.original_name}`)}
-                  >
-                    跳过
-                  </button>
+                  {#if selectMode}
+                    <span class="check-box mono">{selectedSet.has(item.id) ? '✓' : ''}</span>
+                  {:else}
+                    <button
+                      class="skip-btn"
+                      disabled={busy}
+                      onclick={() => act(`/api/assets/${item.id}/skip`, `已永久跳过 ${item.original_name}`)}
+                    >
+                      跳过
+                    </button>
+                  {/if}
                   <div class="thumb-meta mono">
                     <span>{item.type === 'VIDEO' ? 'VID' : 'IMG'} {fmtBytes(item.size)}</span>
                     <span class:green={item.state === 'FREED_ON_PIXEL'} class:peach={item.state === 'PULLED'}>
@@ -1357,7 +1439,7 @@
         <div class="modal-meta mono">
           <div><b>状态:</b> {previewItem.state} (Batch #{previewItem.batch_seq}) · <b>可见性:</b> {previewItem.visibility} · <b>大小:</b> {fmtBytes(previewItem.size)}</div>
           {#if previewItem.live_video_id}
-            <div><b>实况伴生视频 ID:</b> {previewItem.live_video_id}</div>
+            <div><b>iOS实况伴生视频 ID:</b> {previewItem.live_video_id}</div>
           {/if}
           <div><b>时间线:</b> 入队 {fmtTime(previewItem.queued_at)} / 拉取 {fmtTime(previewItem.pulled_at)} / 释放 {fmtTime(previewItem.freed_at)} / 归档 {fmtTime(previewItem.synced_at)}</div>
           {#if previewDetail}
@@ -1660,4 +1742,6 @@
   .modal-meta { font-size: 11px; display: flex; flex-direction: column; gap: 4px; background: var(--well); padding: 10px; border-radius: 6px; border: 1px solid var(--border); }
   .path-line { word-break: break-all; color: var(--muted); }
   .modal-foot { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
+  .thumb.selected { outline: 3px solid var(--mauve); outline-offset: -3px; }
+  .check-box { position: absolute; top: 5px; right: 5px; width: 18px; height: 18px; border-radius: 4px; background: rgba(24, 25, 38, 0.85); border: 2px solid var(--mauve); color: var(--mauve); display: flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 900; pointer-events: none; }
 </style>
