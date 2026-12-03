@@ -37,6 +37,8 @@ type RelayLimits struct {
 	Mode          string `json:"mode"` // size | count | both
 	MaxBatchGB    int64  `json:"max_batch_gb"`
 	MaxBatchCount int    `json:"max_batch_count"`
+	LivePhotoMode string `json:"live_photo_mode"` // skip_live | still_only | pair
+	IncludeLocked bool   `json:"include_locked"`
 }
 
 type RelayItem struct {
@@ -46,6 +48,9 @@ type RelayItem struct {
 	VirtualName   string `json:"virtual_name"`
 	OriginalName  string `json:"original_name"`
 	Type          string `json:"type"`
+	Visibility    string `json:"visibility"`
+	LiveVideoID   string `json:"live_video_id"`
+	IsLive        bool   `json:"is_live"`
 	Size          int64  `json:"size"`
 	FileCreatedAt string `json:"file_created_at"`
 	State         string `json:"state"`
@@ -121,31 +126,35 @@ type UserSummary struct {
 }
 
 type StatusSnapshot struct {
-	UserSlug          string            `json:"user_slug"`
-	UserName          string            `json:"user_name"`
-	ImmichExternalURL string            `json:"immich_external_url"`
-	QueuedCount       int               `json:"queued_count"`
-	SyncedCount       int               `json:"synced_count"`
-	PendingCount      int               `json:"pending_count"`
-	SkippedCount      int               `json:"skipped_count"`
-	SyncedBytes       int64             `json:"synced_bytes"`
-	QueuedBytes       int64             `json:"queued_bytes"`
-	PendingBytes      int64             `json:"pending_bytes"`
-	LimitMode         string            `json:"limit_mode"`
-	MaxBatchGB        int64             `json:"max_batch_gb"`
-	MaxBatchCount     int               `json:"max_batch_count"`
-	WebDAVPrefix      string            `json:"webdav_prefix"`
-	WebDAVEnabled     bool              `json:"webdav_enabled"`
-	MetricsEnabled    bool              `json:"metrics_enabled"`
-	StatsCachedAt     time.Time         `json:"stats_cached_at"`
-	Media             MediaTelemetry    `json:"media"`
-	Yearly            []YearTelemetry   `json:"yearly"`
-	Daily             []DailyThroughput `json:"daily"`
-	Live              LiveMetrics       `json:"live"`
-	Autopilot         AutopilotConfig   `json:"autopilot"`
-	CurrentBatch      *BatchLease       `json:"current_batch"`
-	Batches           []BatchSummary    `json:"batches"`
-	RecentEvents      []AuditEvent      `json:"recent_events"`
+	UserSlug           string            `json:"user_slug"`
+	UserName           string            `json:"user_name"`
+	ImmichExternalURL  string            `json:"immich_external_url"`
+	QueuedCount        int               `json:"queued_count"`
+	SyncedCount        int               `json:"synced_count"`
+	PendingCount       int               `json:"pending_count"`
+	LivePendingCount   int               `json:"live_pending_count"`
+	LockedPendingCount int               `json:"locked_pending_count"`
+	SkippedCount       int               `json:"skipped_count"`
+	SyncedBytes        int64             `json:"synced_bytes"`
+	QueuedBytes        int64             `json:"queued_bytes"`
+	PendingBytes       int64             `json:"pending_bytes"`
+	LimitMode          string            `json:"limit_mode"`
+	MaxBatchGB         int64             `json:"max_batch_gb"`
+	MaxBatchCount      int               `json:"max_batch_count"`
+	LivePhotoMode      string            `json:"live_photo_mode"`
+	IncludeLocked      bool              `json:"include_locked"`
+	WebDAVPrefix       string            `json:"webdav_prefix"`
+	WebDAVEnabled      bool              `json:"webdav_enabled"`
+	MetricsEnabled     bool              `json:"metrics_enabled"`
+	StatsCachedAt      time.Time         `json:"stats_cached_at"`
+	Media              MediaTelemetry    `json:"media"`
+	Yearly             []YearTelemetry   `json:"yearly"`
+	Daily              []DailyThroughput `json:"daily"`
+	Live               LiveMetrics       `json:"live"`
+	Autopilot          AutopilotConfig   `json:"autopilot"`
+	CurrentBatch       *BatchLease       `json:"current_batch"`
+	Batches            []BatchSummary    `json:"batches"`
+	RecentEvents       []AuditEvent      `json:"recent_events"`
 }
 
 type MemberOverview struct {
@@ -237,7 +246,7 @@ func newRelayManager(ctx context.Context, db *sql.DB, cfg *config.Config, uCfg c
 	if err != nil {
 		return nil, err
 	}
-	lim, err := loadRelayLimits(db, uCfg.Slug, cfg.Relay.LimitMode, cfg.Relay.MaxBatchGB, cfg.Relay.MaxBatchCount)
+	lim, err := loadRelayLimits(db, uCfg.Slug, cfg.Relay.LimitMode, cfg.Relay.MaxBatchGB, cfg.Relay.MaxBatchCount, cfg.Relay.LivePhotoMode, cfg.Relay.IncludeLocked)
 	if err != nil {
 		return nil, err
 	}
@@ -263,7 +272,7 @@ func newRelayManager(ctx context.Context, db *sql.DB, cfg *config.Config, uCfg c
 		disp = me.Name
 	}
 
-	slog.Info("用户中继实例就绪", "slug", uCfg.Slug, "display", disp, "limit_mode", lim.Mode, "max_gb", lim.MaxBatchGB)
+	slog.Info("用户中继实例就绪", "slug", uCfg.Slug, "display", disp, "live_mode", lim.LivePhotoMode, "include_locked", lim.IncludeLocked)
 	return &RelayManager{
 		slug:        uCfg.Slug,
 		displayName: disp,
@@ -362,6 +371,7 @@ func (m *RelayManager) invalidateCacheLocked() {
 func (m *RelayManager) Status(ctx context.Context, forceRefresh bool, window string, webdavOn, metricsOn bool) (*StatusSnapshot, error) {
 	m.mu.RLock()
 	c := m.cache
+	incLocked := m.limits.IncludeLocked
 	m.mu.RUnlock()
 
 	if forceRefresh || c == nil || time.Since(c.fetchedAt) > statsCacheTTL {
@@ -372,13 +382,13 @@ func (m *RelayManager) Status(ctx context.Context, forceRefresh bool, window str
 		)
 		exclude := []string{m.queuedTag.ID, m.syncedTag.ID, m.skipTag.ID}
 		wg.Add(4)
-		go func() { defer wg.Done(); qStats, qErr = m.immich.StatsByTag(ctx, m.user.ID, m.queuedTag.ID) }()
-		go func() { defer wg.Done(); sStats, sErr = m.immich.StatsByTag(ctx, m.user.ID, m.syncedTag.ID) }()
+		go func() { defer wg.Done(); qStats, qErr = m.immich.StatsByTag(ctx, m.user.ID, m.queuedTag.ID, true) }()
+		go func() { defer wg.Done(); sStats, sErr = m.immich.StatsByTag(ctx, m.user.ID, m.syncedTag.ID, true) }()
 		go func() {
 			defer wg.Done()
-			pStats, pErr = m.immich.StatsPending(ctx, m.user.ID, exclude, m.cfg.Relay.SinceDate)
+			pStats, pErr = m.immich.StatsPending(ctx, m.user.ID, exclude, m.cfg.Relay.SinceDate, incLocked)
 		}()
-		go func() { defer wg.Done(); kStats, kErr = m.immich.StatsByTag(ctx, m.user.ID, m.skipTag.ID) }()
+		go func() { defer wg.Done(); kStats, kErr = m.immich.StatsByTag(ctx, m.user.ID, m.skipTag.ID, true) }()
 		wg.Wait()
 
 		if err := errors.Join(qErr, sErr, pErr, kErr); err != nil {
@@ -442,23 +452,27 @@ func (m *RelayManager) Status(ctx context.Context, forceRefresh bool, window str
 	}
 
 	return &StatusSnapshot{
-		UserSlug:          m.slug,
-		UserName:          m.displayName,
-		ImmichExternalURL: m.cfg.Immich.ExternalURL,
-		QueuedCount:       c.queued.Total,
-		SyncedCount:       c.synced.Total,
-		PendingCount:      c.pending.Total,
-		SkippedCount:      c.skipped,
-		SyncedBytes:       c.synced.Bytes,
-		QueuedBytes:       c.queued.Bytes,
-		PendingBytes:      c.pending.Bytes,
-		LimitMode:         m.limits.Mode,
-		MaxBatchGB:        m.limits.MaxBatchGB,
-		MaxBatchCount:     m.limits.MaxBatchCount,
-		WebDAVPrefix:      m.cfg.WebDAV.Prefix,
-		WebDAVEnabled:     webdavOn,
-		MetricsEnabled:    metricsOn,
-		StatsCachedAt:     c.fetchedAt,
+		UserSlug:           m.slug,
+		UserName:           m.displayName,
+		ImmichExternalURL:  m.cfg.Immich.ExternalURL,
+		QueuedCount:        c.queued.Total,
+		SyncedCount:        c.synced.Total,
+		PendingCount:       c.pending.Total,
+		LivePendingCount:   c.pending.LiveCount,
+		LockedPendingCount: c.pending.LockedCount,
+		SkippedCount:       c.skipped,
+		SyncedBytes:        c.synced.Bytes,
+		QueuedBytes:        c.queued.Bytes,
+		PendingBytes:       c.pending.Bytes,
+		LimitMode:          m.limits.Mode,
+		MaxBatchGB:         m.limits.MaxBatchGB,
+		MaxBatchCount:      m.limits.MaxBatchCount,
+		LivePhotoMode:      m.limits.LivePhotoMode,
+		IncludeLocked:      m.limits.IncludeLocked,
+		WebDAVPrefix:       m.cfg.WebDAV.Prefix,
+		WebDAVEnabled:      webdavOn,
+		MetricsEnabled:     metricsOn,
+		StatsCachedAt:      c.fetchedAt,
 		Media: MediaTelemetry{
 			ImagesSynced:  c.synced.Images,
 			ImagesPending: c.pending.Images + c.queued.Images,
@@ -475,24 +489,27 @@ func (m *RelayManager) Status(ctx context.Context, forceRefresh bool, window str
 	}, nil
 }
 
-func (m *RelayManager) UpdateLimits(mode string, maxGB int64, maxCount int) error {
+func (m *RelayManager) UpdateLimits(in RelayLimits) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if mode != "size" && mode != "count" && mode != "both" {
-		mode = "size"
+	if in.Mode != "size" && in.Mode != "count" && in.Mode != "both" {
+		in.Mode = "size"
 	}
-	if maxGB < 1 {
-		maxGB = 1
+	if in.LivePhotoMode != "skip_live" && in.LivePhotoMode != "still_only" && in.LivePhotoMode != "pair" {
+		in.LivePhotoMode = "still_only"
 	}
-	if maxCount < 10 {
-		maxCount = 10
+	if in.MaxBatchGB < 1 {
+		in.MaxBatchGB = 1
 	}
-	lim := RelayLimits{Mode: mode, MaxBatchGB: maxGB, MaxBatchCount: maxCount}
-	if err := saveRelayLimits(m.db, m.slug, lim); err != nil {
+	if in.MaxBatchCount < 10 {
+		in.MaxBatchCount = 10
+	}
+	if err := saveRelayLimits(m.db, m.slug, in); err != nil {
 		return err
 	}
-	m.limits = lim
-	insertAudit(m.db, m.slug, "LIMITS_UPDATED", "manual", 0, "", fmt.Sprintf("mode=%s max_gb=%d max_count=%d", mode, maxGB, maxCount))
+	m.limits = in
+	m.invalidateCacheLocked()
+	insertAudit(m.db, m.slug, "LIMITS_UPDATED", "manual", 0, "", fmt.Sprintf("mode=%s gb=%d cnt=%d live=%s locked=%v", in.Mode, in.MaxBatchGB, in.MaxBatchCount, in.LivePhotoMode, in.IncludeLocked))
 	return nil
 }
 
@@ -523,6 +540,7 @@ func (m *RelayManager) loadActiveBatchLocked() (*BatchLease, error) {
 func (m *RelayManager) queryBatchItemsLocked(batchSeq int64) ([]RelayItem, error) {
 	rows, err := m.db.Query(`
 		SELECT row_id, batch_seq, asset_id, virtual_name, original_name, media_type,
+		       visibility, live_video_id, is_live,
 		       size_bytes, file_created_at, state, queued_at, pulled_at, freed_at, synced_at
 		FROM batch_items WHERE user_slug = ? AND batch_seq = ? ORDER BY row_id ASC`, m.slug, batchSeq)
 	if err != nil {
@@ -533,13 +551,16 @@ func (m *RelayManager) queryBatchItemsLocked(batchSeq int64) ([]RelayItem, error
 	items := make([]RelayItem, 0)
 	for rows.Next() {
 		var it RelayItem
+		var isLiveInt int
 		if err := rows.Scan(
 			&it.RowID, &it.BatchSeq, &it.ID, &it.VirtualName, &it.OriginalName,
-			&it.Type, &it.Size, &it.FileCreatedAt, &it.State,
+			&it.Type, &it.Visibility, &it.LiveVideoID, &isLiveInt,
+			&it.Size, &it.FileCreatedAt, &it.State,
 			&it.QueuedAt, &it.PulledAt, &it.FreedAt, &it.SyncedAt,
 		); err != nil {
 			return nil, err
 		}
+		it.IsLive = isLiveInt != 0
 		items = append(items, it)
 	}
 	return items, rows.Err()
@@ -645,6 +666,7 @@ func (m *RelayManager) TraceAssets(query, stateFilter string, limit int) ([]Rela
 	if stateFilter != "" && stateFilter != "ALL" {
 		rows, err = m.db.Query(`
 			SELECT row_id, batch_seq, asset_id, virtual_name, original_name, media_type,
+			       visibility, live_video_id, is_live,
 			       size_bytes, file_created_at, state, queued_at, pulled_at, freed_at, synced_at
 			FROM batch_items
 			WHERE user_slug = ? AND state = ? AND (original_name LIKE ? OR asset_id LIKE ? OR virtual_name LIKE ?)
@@ -652,6 +674,7 @@ func (m *RelayManager) TraceAssets(query, stateFilter string, limit int) ([]Rela
 	} else {
 		rows, err = m.db.Query(`
 			SELECT row_id, batch_seq, asset_id, virtual_name, original_name, media_type,
+			       visibility, live_video_id, is_live,
 			       size_bytes, file_created_at, state, queued_at, pulled_at, freed_at, synced_at
 			FROM batch_items
 			WHERE user_slug = ? AND (original_name LIKE ? OR asset_id LIKE ? OR virtual_name LIKE ?)
@@ -665,13 +688,16 @@ func (m *RelayManager) TraceAssets(query, stateFilter string, limit int) ([]Rela
 	items := make([]RelayItem, 0)
 	for rows.Next() {
 		var it RelayItem
+		var isLiveInt int
 		if err := rows.Scan(
 			&it.RowID, &it.BatchSeq, &it.ID, &it.VirtualName, &it.OriginalName,
-			&it.Type, &it.Size, &it.FileCreatedAt, &it.State,
+			&it.Type, &it.Visibility, &it.LiveVideoID, &isLiveInt,
+			&it.Size, &it.FileCreatedAt, &it.State,
 			&it.QueuedAt, &it.PulledAt, &it.FreedAt, &it.SyncedAt,
 		); err != nil {
 			return nil, err
 		}
+		it.IsLive = isLiveInt != 0
 		items = append(items, it)
 	}
 	return items, rows.Err()
@@ -690,6 +716,8 @@ func (m *RelayManager) NextBatch(ctx context.Context, actor string) (*BatchLease
 	}
 
 	mode := m.limits.Mode
+	liveMode := m.limits.LivePhotoMode
+	incLocked := m.limits.IncludeLocked
 	maxBytes := m.limits.MaxBatchGB * 1024 * 1024 * 1024
 	maxCount := m.limits.MaxBatchCount
 	hitLimit := func(nextBytes int64, curCount int) bool {
@@ -698,7 +726,7 @@ func (m *RelayManager) NextBatch(ctx context.Context, actor string) (*BatchLease
 			return nextBytes > maxBytes || curCount >= 50000
 		case "count":
 			return curCount >= maxCount
-		default: // both
+		default:
 			return nextBytes > maxBytes || curCount >= maxCount
 		}
 	}
@@ -722,29 +750,86 @@ func (m *RelayManager) NextBatch(ctx context.Context, actor string) (*BatchLease
 			if a.IsTrashed || a.IsOffline || a.OwnerID != m.user.ID {
 				continue
 			}
+			// 永远过滤实况伴生隐藏 .MOV（由主图 livePhotoVideoId 统一接管）
+			if a.Visibility == "hidden" {
+				continue
+			}
+			if a.Visibility == "locked" && !incLocked {
+				continue
+			}
+
+			liveID := ""
+			if a.LivePhotoVideoID != nil {
+				liveID = *a.LivePhotoVideoID
+			}
+			isLive := liveID != ""
+			if isLive && liveMode == "skip_live" {
+				continue
+			}
+
 			sz := a.ExifInfo.FileSizeInByte
 			if sz <= 0 {
 				if headSz, err := m.immich.HeadAssetOriginalSize(ctx, a.ID); err == nil {
 					sz = headSz
 				}
 			}
-			if len(items) > 0 && hitLimit(totalBytes+sz, len(items)) {
+
+			// 若为 pair 模式，预取伴生 MOV 大小一起计入批次体积
+			var movSize int64
+			if isLive && liveMode == "pair" {
+				if headSz, err := m.immich.HeadAssetOriginalSize(ctx, liveID); err == nil {
+					movSize = headSz
+				}
+			}
+
+			addCount := 1
+			if isLive && liveMode == "pair" {
+				addCount = 2
+			}
+			if len(items) > 0 && hitLimit(totalBytes+sz+movSize, len(items)+addCount-1) {
 				goto done
 			}
+
 			shortID := a.ID
 			if len(shortID) > 8 {
 				shortID = shortID[:8]
 			}
+			cleanOrig := sanitizeName(a.OriginalFileName)
+			vis := a.Visibility
+			if vis == "" {
+				vis = "timeline"
+			}
+
 			items = append(items, RelayItem{
 				ID:            a.ID,
-				VirtualName:   fmt.Sprintf("%s_%s", shortID, sanitizeName(a.OriginalFileName)),
+				VirtualName:   fmt.Sprintf("%s_%s", shortID, cleanOrig),
 				OriginalName:  a.OriginalFileName,
 				Type:          a.Type,
+				Visibility:    vis,
+				LiveVideoID:   liveID,
+				IsLive:        isLive,
 				Size:          sz,
 				FileCreatedAt: a.FileCreatedAt.Format(time.RFC3339),
 				State:         StateQueued,
 			})
 			totalBytes += sz
+
+			if isLive && liveMode == "pair" {
+				stem := strings.TrimSuffix(cleanOrig, filepath.Ext(cleanOrig))
+				items = append(items, RelayItem{
+					ID:            liveID,
+					VirtualName:   fmt.Sprintf("%s_%s.MOV", shortID, stem),
+					OriginalName:  fmt.Sprintf("%s.MOV (Live)", stem),
+					Type:          "VIDEO",
+					Visibility:    "hidden",
+					LiveVideoID:   "",
+					IsLive:        true,
+					Size:          movSize,
+					FileCreatedAt: a.FileCreatedAt.Format(time.RFC3339),
+					State:         StateQueued,
+				})
+				totalBytes += movSize
+			}
 		}
 		if nextCursor == "" {
 			break
@@ -782,8 +867,8 @@ done:
 	}
 
 	stmt, err := tx.Prepare(`
-		INSERT INTO batch_items(user_slug, batch_seq, asset_id, virtual_name, original_name, media_type, size_bytes, file_created_at, state, queued_at)
-		VALUES(?,?,?,?,?,?,?,?,?,?)`)
+		INSERT INTO batch_items(user_slug, batch_seq, asset_id, virtual_name, original_name, media_type, visibility, live_video_id, is_live, size_bytes, file_created_at, state, queued_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`)
 	if err != nil {
 		_ = tx.Rollback()
 		return nil, err
@@ -791,7 +876,11 @@ done:
 	for i := range items {
 		items[i].BatchSeq = seq
 		items[i].QueuedAt = ts
-		if _, err := stmt.Exec(m.slug, seq, items[i].ID, items[i].VirtualName, items[i].OriginalName, items[i].Type, items[i].Size, items[i].FileCreatedAt, StateQueued, ts); err != nil {
+		isLiveInt := 0
+		if items[i].IsLive {
+			isLiveInt = 1
+		}
+		if _, err := stmt.Exec(m.slug, seq, items[i].ID, items[i].VirtualName, items[i].OriginalName, items[i].Type, items[i].Visibility, items[i].LiveVideoID, isLiveInt, items[i].Size, items[i].FileCreatedAt, StateQueued, ts); err != nil {
 			stmt.Close()
 			_ = tx.Rollback()
 			return nil, err
@@ -802,7 +891,7 @@ done:
 		return nil, err
 	}
 
-	insertAudit(m.db, m.slug, "BATCH_CREATED", actor, seq, "", fmt.Sprintf("%d items, %d bytes (%s)", len(items), totalBytes, mode))
+	insertAudit(m.db, m.slug, "BATCH_CREATED", actor, seq, "", fmt.Sprintf("%d items, %d bytes (mode=%s, live=%s)", len(items), totalBytes, mode, liveMode))
 	m.invalidateCacheLocked()
 	return m.loadActiveBatchLocked()
 }

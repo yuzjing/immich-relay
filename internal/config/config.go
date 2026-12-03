@@ -40,6 +40,8 @@ type RelayConfig struct {
 	LimitMode     string `toml:"limit_mode"` // size | count | both
 	MaxBatchGB    int64  `toml:"max_batch_gb"`
 	MaxBatchCount int    `toml:"max_batch_count"`
+	LivePhotoMode string `toml:"live_photo_mode"` // skip_live | still_only | pair
+	IncludeLocked bool   `toml:"include_locked"`
 	SinceDate     string `toml:"since_date"`
 }
 
@@ -78,7 +80,7 @@ func defaultConfig() Config {
 		Server: ServerConfig{Listen: ":8080", MetricsEnabled: false},
 		Log:    LogConfig{Level: "info", Format: "text"},
 		Immich: ImmichConfig{
-			BaseURL:     "http://immich-server:2283",
+			BaseURL:     "http://immich-pod:2283",
 			ExternalURL: "https://immich.lab.528900.xyz",
 		},
 		Relay: RelayConfig{
@@ -88,6 +90,8 @@ func defaultConfig() Config {
 			LimitMode:     "size",
 			MaxBatchGB:    50,
 			MaxBatchCount: 5000,
+			LivePhotoMode: "still_only",
+			IncludeLocked: false,
 		},
 		WebDAV: WebDAVConfig{Prefix: "/dav", Username: "pixel"},
 	}
@@ -175,6 +179,7 @@ func applyEnv(cfg *Config) {
 	setStr("RELAY_SYNCED_TAG", &cfg.Relay.SyncedTag)
 	setStr("RELAY_SKIP_TAG", &cfg.Relay.SkipTag)
 	setStr("RELAY_LIMIT_MODE", &cfg.Relay.LimitMode)
+	setStr("RELAY_LIVE_PHOTO_MODE", &cfg.Relay.LivePhotoMode)
 	setStr("RELAY_SINCE_DATE", &cfg.Relay.SinceDate)
 	setStr("WEBDAV_PREFIX", &cfg.WebDAV.Prefix)
 	setStr("WEBDAV_USER", &cfg.WebDAV.Username)
@@ -189,6 +194,11 @@ func applyEnv(cfg *Config) {
 	if v := os.Getenv("METRICS_ENABLED"); v != "" {
 		if b, err := strconv.ParseBool(v); err == nil {
 			cfg.Server.MetricsEnabled = b
+		}
+	}
+	if v := os.Getenv("RELAY_INCLUDE_LOCKED"); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			cfg.Relay.IncludeLocked = b
 		}
 	}
 	if v := os.Getenv("RELAY_MAX_BATCH_GB"); v != "" {

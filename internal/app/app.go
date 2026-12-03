@@ -158,7 +158,7 @@ func (a *Application) Run(ctx context.Context) error {
 			writeErr(w, http.StatusBadRequest, err)
 			return
 		}
-		if err := m.UpdateLimits(body.Mode, body.MaxBatchGB, body.MaxBatchCount); err != nil {
+		if err := m.UpdateLimits(body); err != nil {
 			writeErr(w, http.StatusInternalServerError, err)
 			return
 		}

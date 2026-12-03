@@ -28,6 +28,9 @@ CREATE TABLE IF NOT EXISTS batch_items (
 	virtual_name    TEXT NOT NULL,
 	original_name   TEXT NOT NULL,
 	media_type      TEXT NOT NULL,
+	visibility      TEXT NOT NULL DEFAULT 'timeline',
+	live_video_id   TEXT NOT NULL DEFAULT '',
+	is_live         INTEGER NOT NULL DEFAULT 0,
 	size_bytes      INTEGER NOT NULL,
 	file_created_at TEXT NOT NULL,
 	state           TEXT NOT NULL,
@@ -93,6 +96,17 @@ func openRelayDB(dbPath string) (*sql.DB, error) {
 			return nil, err
 		}
 	}
+	for _, col := range [][2]string{
+		{"visibility", "TEXT NOT NULL DEFAULT 'timeline'"},
+		{"live_video_id", "TEXT NOT NULL DEFAULT ''"},
+		{"is_live", "INTEGER NOT NULL DEFAULT 0"},
+	} {
+		if err := ensureColumn(db, "batch_items", col[0], col[1]); err != nil {
+			db.Close()
+			return nil, err
+		}
+	}
+
 	_, _ = db.Exec(`CREATE INDEX IF NOT EXISTS idx_batches_user ON batches(user_slug)`)
 	_, _ = db.Exec(`CREATE INDEX IF NOT EXISTS idx_batch_items_user ON batch_items(user_slug)`)
 	return db, nil
@@ -186,11 +200,20 @@ func saveAutopilotConfig(db *sql.DB, slug string, cfg AutopilotConfig) error {
 	return err
 }
 
-func loadRelayLimits(db *sql.DB, slug string, defMode string, defGB int64, defCount int) (RelayLimits, error) {
+func loadRelayLimits(db *sql.DB, slug string, defMode string, defGB int64, defCount int, defLiveMode string, defIncludeLocked bool) (RelayLimits, error) {
 	if defMode == "" {
 		defMode = "size"
 	}
-	lim := RelayLimits{Mode: defMode, MaxBatchGB: defGB, MaxBatchCount: defCount}
+	if defLiveMode == "" {
+		defLiveMode = "still_only"
+	}
+	lim := RelayLimits{
+		Mode:          defMode,
+		MaxBatchGB:    defGB,
+		MaxBatchCount: defCount,
+		LivePhotoMode: defLiveMode,
+		IncludeLocked: defIncludeLocked,
+	}
 	var raw string
 	err := db.QueryRow(`SELECT value FROM settings WHERE key = ?`, "limits:"+slug).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -204,6 +227,9 @@ func loadRelayLimits(db *sql.DB, slug string, defMode string, defGB int64, defCo
 	}
 	if lim.Mode == "" {
 		lim.Mode = defMode
+	}
+	if lim.LivePhotoMode == "" {
+		lim.LivePhotoMode = defLiveMode
 	}
 	return lim, nil
 }

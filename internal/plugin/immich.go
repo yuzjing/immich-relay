@@ -58,6 +58,8 @@ type Asset struct {
 	ID               string    `json:"id"`
 	OwnerID          string    `json:"ownerId"`
 	Type             string    `json:"type"`
+	Visibility       string    `json:"visibility"`       // timeline | archive | hidden | locked
+	LivePhotoVideoID *string   `json:"livePhotoVideoId"` // iPhone Live Photo 伴生 MOV UUID
 	OriginalFileName string    `json:"originalFileName"`
 	FileCreatedAt    time.Time `json:"fileCreatedAt"`
 	IsTrashed        bool      `json:"isTrashed"`
@@ -68,6 +70,8 @@ type Asset struct {
 type AssetDetail struct {
 	ID               string   `json:"id"`
 	Type             string   `json:"type"`
+	Visibility       string   `json:"visibility"`
+	LivePhotoVideoID *string  `json:"livePhotoVideoId"`
 	OriginalFileName string   `json:"originalFileName"`
 	OriginalPath     string   `json:"originalPath"`
 	LocalDateTime    string   `json:"localDateTime"`
@@ -76,11 +80,13 @@ type AssetDetail struct {
 }
 
 type StatsBreakdown struct {
-	Total  int         `json:"total"`
-	Images int         `json:"images"`
-	Videos int         `json:"videos"`
-	Bytes  int64       `json:"bytes"`
-	ByYear map[int]int `json:"by_year"`
+	Total       int         `json:"total"`
+	Images      int         `json:"images"`
+	Videos      int         `json:"videos"`
+	LiveCount   int         `json:"live_count"`
+	LockedCount int         `json:"locked_count"`
+	Bytes       int64       `json:"bytes"`
+	ByYear      map[int]int `json:"by_year"`
 }
 
 type searchRequest struct {
@@ -201,7 +207,7 @@ func buildBaseFilter(sinceDate string) *searchFilter {
 	return f
 }
 
-func (c *ImmichClient) collectStats(ctx context.Context, ownerID string, filter *searchFilter) (StatsBreakdown, error) {
+func (c *ImmichClient) collectStats(ctx context.Context, ownerID string, filter *searchFilter, includeLocked bool) (StatsBreakdown, error) {
 	stats := StatsBreakdown{ByYear: make(map[int]int)}
 	cursor := ""
 	for {
@@ -218,6 +224,19 @@ func (c *ImmichClient) collectStats(ctx context.Context, ownerID string, filter 
 		for _, it := range res.Assets.Items {
 			if ownerID != "" && it.OwnerID != ownerID {
 				continue
+			}
+			// 实况伴生隐藏 .MOV 不计入逻辑资产数，避免重复统计
+			if it.Visibility == "hidden" {
+				continue
+			}
+			if it.Visibility == "locked" {
+				stats.LockedCount++
+				if !includeLocked {
+					continue
+				}
+			}
+			if it.LivePhotoVideoID != nil && *it.LivePhotoVideoID != "" {
+				stats.LiveCount++
 			}
 			stats.Total++
 			stats.Bytes += it.ExifInfo.FileSizeInByte
@@ -238,16 +257,16 @@ func (c *ImmichClient) collectStats(ctx context.Context, ownerID string, filter 
 	return stats, nil
 }
 
-func (c *ImmichClient) StatsByTag(ctx context.Context, ownerID, tagID string) (StatsBreakdown, error) {
+func (c *ImmichClient) StatsByTag(ctx context.Context, ownerID, tagID string, includeLocked bool) (StatsBreakdown, error) {
 	f := buildBaseFilter("")
 	f.TagIDs = &idsFilter{Any: []string{tagID}}
-	return c.collectStats(ctx, ownerID, f)
+	return c.collectStats(ctx, ownerID, f, includeLocked)
 }
 
-func (c *ImmichClient) StatsPending(ctx context.Context, ownerID string, excludeTagIDs []string, sinceDate string) (StatsBreakdown, error) {
+func (c *ImmichClient) StatsPending(ctx context.Context, ownerID string, excludeTagIDs []string, sinceDate string, includeLocked bool) (StatsBreakdown, error) {
 	f := buildBaseFilter(sinceDate)
 	f.TagIDs = &idsFilter{None: excludeTagIDs}
-	return c.collectStats(ctx, ownerID, f)
+	return c.collectStats(ctx, ownerID, f, includeLocked)
 }
 
 func (c *ImmichClient) SearchPendingChunk(ctx context.Context, excludeTagIDs []string, sinceDate, cursor string, size int) ([]Asset, string, error) {

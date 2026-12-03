@@ -1,7 +1,9 @@
+
 <script lang="ts">
   type ThemeMode = 'auto' | 'dark' | 'light';
   type LiveWindow = '60s' | '15m' | '24h';
   type LimitMode = 'size' | 'count' | 'both';
+  type LivePhotoMode = 'skip_live' | 'still_only' | 'pair';
 
   interface UserSummary {
     slug: string;
@@ -49,6 +51,9 @@
     virtual_name: string;
     original_name: string;
     type: string;
+    visibility: string;
+    live_video_id: string;
+    is_live: boolean;
     size: number;
     file_created_at: string;
     state: string;
@@ -61,6 +66,8 @@
   interface AssetDetail {
     id: string;
     type: string;
+    visibility: string;
+    livePhotoVideoId?: string;
     originalFileName: string;
     originalPath: string;
     localDateTime: string;
@@ -123,6 +130,8 @@
     queued_count: number;
     synced_count: number;
     pending_count: number;
+    live_pending_count: number;
+    locked_pending_count: number;
     skipped_count: number;
     synced_bytes: number;
     queued_bytes: number;
@@ -130,6 +139,8 @@
     limit_mode: LimitMode;
     max_batch_gb: number;
     max_batch_count: number;
+    live_photo_mode: LivePhotoMode;
+    include_locked: boolean;
     webdav_prefix: string;
     webdav_enabled: boolean;
     metrics_enabled: boolean;
@@ -174,13 +185,15 @@
   let hoverYear = $state<YearTelemetry | null>(null);
   let hoverDay = $state<DailyThroughput | null>(null);
 
-  let batchFilter = $state<'ALL' | 'QUEUED' | 'PULLED' | 'FREED_ON_PIXEL' | 'VIDEO'>('ALL');
+  let batchFilter = $state<'ALL' | 'QUEUED' | 'PULLED' | 'FREED_ON_PIXEL' | 'VIDEO' | 'LIVE'>('ALL');
   let batchPage = $state(0);
   const PAGE_SIZE = 40;
 
   let limitMode = $state<LimitMode>('size');
   let limitGB = $state(50);
   let limitCount = $state(5000);
+  let livePhotoMode = $state<LivePhotoMode>('still_only');
+  let includeLocked = $state(false);
 
   let apDraft = $state<AutopilotConfig>({
     enabled: false,
@@ -223,6 +236,7 @@
     return activeItems.filter((i) => {
       if (batchFilter === 'ALL') return true;
       if (batchFilter === 'VIDEO') return i.type === 'VIDEO';
+      if (batchFilter === 'LIVE') return i.is_live;
       return i.state === batchFilter;
     });
   });
@@ -269,7 +283,6 @@
     return { list, maxCnt, line: pts.join(' ') };
   });
 
-  // 真实峰值不虚标 1.0，仅用 Math.max(0.1, realPeak) 防止除以零
   const speedPath = $derived.by(() => {
     const arr = live.series_mbps ?? [];
     const realPeak = arr.length > 0 ? Math.max(...arr) : 0;
@@ -286,6 +299,17 @@
       line: pts.join(' '),
       area: `0,${h} ${pts.join(' ')} ${w},${h}`
     };
+  });
+
+  const policyDirty = $derived.by(() => {
+    if (!status) return false;
+    return (
+      status.limit_mode !== limitMode ||
+      status.max_batch_gb !== limitGB ||
+      status.max_batch_count !== limitCount ||
+      status.live_photo_mode !== livePhotoMode ||
+      status.include_locked !== includeLocked
+    );
   });
 
   const davEndpoint = $derived(
@@ -438,6 +462,8 @@
       limitMode = data.limit_mode || 'size';
       limitGB = data.max_batch_gb;
       limitCount = data.max_batch_count;
+      livePhotoMode = data.live_photo_mode || 'still_only';
+      includeLocked = !!data.include_locked;
       if (batchPage >= Math.ceil(filteredBatchItems.length / PAGE_SIZE)) batchPage = 0;
     } catch (e) {
       errorMsg = e instanceof Error ? e.message : String(e);
@@ -568,7 +594,6 @@
     {#if errorMsg}<div class="banner err">ERR: {errorMsg}</div>{/if}
     {#if notice}<div class="banner ok">{notice}</div>{/if}
 
-    <!-- 家庭总面板 -->
     {#if multiUserMode && overview}
       <section class="panel overview-panel">
         <div class="panel-header">
@@ -619,7 +644,7 @@
         </div>
       {/if}
 
-      <!-- 1. 四彩 KPI (第3卡回归 ACTIVE QUEUE) -->
+      <!-- 1. 四彩 KPI -->
       <section class="kpi-grid">
         <div class="panel kpi donut-kpi">
           <svg viewBox="0 0 42 42" class="donut-svg">
@@ -661,7 +686,9 @@
         <div class="panel kpi">
           <div class="kpi-label">PENDING BACKLOG</div>
           <div class="kpi-val sky">{status.pending_count.toLocaleString()}</div>
-          <div class="kpi-sub">待传 {fmtBytes(status.pending_bytes)} · 跳过 {status.skipped_count}</div>
+          <div class="kpi-sub">
+            {fmtBytes(status.pending_bytes)} · 实况 {status.live_pending_count} · 锁定 {status.locked_pending_count} · 跳过 {status.skipped_count}
+          </div>
         </div>
       </section>
 
@@ -769,7 +796,7 @@
         {/if}
       </section>
 
-      <!-- 3. 四态事务控制中心 + 三选一上限模式 -->
+      <!-- 3. 四态事务控制中心 + 拉取前筛选策略 (上限 + LivePhoto + Locked) -->
       <section class="panel">
         <div class="panel-header">
           <div class="stepper">
@@ -783,7 +810,7 @@
           </div>
 
           <div class="limit-editor mono">
-            <select bind:value={limitMode}>
+            <select bind:value={limitMode} title="批次上限模式">
               <option value="size">按容量上限</option>
               <option value="count">按数量上限</option>
               <option value="both">双限(先到先停)</option>
@@ -794,12 +821,32 @@
             {#if limitMode !== 'size'}
               <input type="number" min="10" max="50000" bind:value={limitCount} /><span>项</span>
             {/if}
+
+            <select bind:value={livePhotoMode} title="iPhone 实况处理策略">
+              <option value="skip_live">实况: 跳过留待最后</option>
+              <option value="still_only">实况: 仅传高清主图</option>
+              <option value="pair">实况: 成对双传(HEIC+MOV)</option>
+            </select>
+
+            <label class="toggle" title="勾选后将包含 Immich 已锁定文件夹(locked)的私密资产">
+              <input type="checkbox" bind:checked={includeLocked} />
+              <span>含锁定箱</span>
+            </label>
+
             <button
               class="btn-mini"
+              class:btn-primary={policyDirty}
               disabled={busy}
-              onclick={() => act('/api/limits', '单批限制策略已保存', { mode: limitMode, max_batch_gb: limitGB, max_batch_count: limitCount })}
+              onclick={() =>
+                act('/api/limits', '拉取筛选策略已保存', {
+                  mode: limitMode,
+                  max_batch_gb: limitGB,
+                  max_batch_count: limitCount,
+                  live_photo_mode: livePhotoMode,
+                  include_locked: includeLocked
+                })}
             >
-              保存策略
+              {policyDirty ? '保存策略 *' : '保存策略'}
             </button>
           </div>
         </div>
@@ -809,10 +856,11 @@
             {#if status.current_batch && activeItems.length > 0}
               BATCH #{status.current_batch.batch_seq} · {activeItems.length} 项 ({fmtBytes(batchBytesTotal)}) · 已拉取 {pulledCount} · 已释放 {freedCount}
             {:else}
-              IDLE · 当前限制:
-              {#if status.limit_mode === 'size'}按容量 {status.max_batch_gb} GiB
-              {:else if status.limit_mode === 'count'}按数量 {status.max_batch_count} 项
-              {:else}双限 {status.max_batch_gb} GiB / {status.max_batch_count} 项 (先到即停){/if}
+              IDLE · 策略:
+              {#if status.limit_mode === 'size'}{status.max_batch_gb} GiB
+              {:else if status.limit_mode === 'count'}{status.max_batch_count} 项
+              {:else}{status.max_batch_gb} GiB/{status.max_batch_count} 项{/if}
+              · 实况: {status.live_photo_mode} · 锁定箱: {status.include_locked ? '包含' : '跳过'}
             {/if}
           </div>
 
@@ -873,7 +921,7 @@
 
           <div class="filter-bar">
             <div class="tabs">
-              {#each [['ALL', '全部'], ['QUEUED', '待拉取'], ['PULLED', '已拉取'], ['FREED_ON_PIXEL', '已释放'], ['VIDEO', '仅视频']] as [k, label]}
+              {#each [['ALL', '全部'], ['QUEUED', '待拉取'], ['PULLED', '已拉取'], ['FREED_ON_PIXEL', '已释放'], ['LIVE', '实况'], ['VIDEO', '仅视频']] as [k, label]}
                 <button
                   class:tab-on={batchFilter === k}
                   onclick={() => {
@@ -902,6 +950,11 @@
                 <button class="thumb-open" onclick={() => openPreview(item)} title={`预览 ${item.original_name}`}>
                   <img src={withUser(`/api/assets/${item.id}/thumbnail`)} alt={item.original_name} loading="lazy" />
                 </button>
+                {#if item.is_live}
+                  <span class="badge-tl live-pill mono">LIVE</span>
+                {:else if item.visibility === 'locked'}
+                  <span class="badge-tl lock-pill mono">LOCK</span>
+                {/if}
                 <button
                   class="skip-btn"
                   disabled={busy}
@@ -998,6 +1051,8 @@
                     <td>#{r.batch_seq}</td>
                     <td>
                       <button class="link-btn" onclick={() => openPreview(r)}>{r.original_name}</button>
+                      {#if r.is_live}<span class="mini-tag live-pill">LIVE</span>{/if}
+                      {#if r.visibility === 'locked'}<span class="mini-tag lock-pill">LOCKED</span>{/if}
                       <div class="muted" style="font-size:10px;">{r.id}</div>
                     </td>
                     <td><span class="state-badge">{r.state}</span></td>
@@ -1055,7 +1110,7 @@
                             <button class="mini-row-btn" onclick={() => openPreview(it)}>
                               <img src={withUser(`/api/assets/${it.id}/thumbnail`)} alt={it.original_name} loading="lazy" />
                               <div class="mini-row-info">
-                                <div>{it.original_name}</div>
+                                <div>{it.original_name} {#if it.is_live}[LIVE]{/if}</div>
                                 <div class="muted">[{it.state}] · {fmtBytes(it.size)}</div>
                               </div>
                             </button>
@@ -1077,7 +1132,11 @@
     <div class="modal-backdrop" role="presentation" onclick={(e: MouseEvent) => e.target === e.currentTarget && (previewItem = null)}>
       <div class="modal-card" role="dialog" aria-modal="true">
         <div class="modal-head">
-          <div class="mono" style="font-weight:700;">{previewItem.original_name}</div>
+          <div class="mono" style="font-weight:700;">
+            {previewItem.original_name}
+            {#if previewItem.is_live}<span class="mini-tag live-pill">LIVE</span>{/if}
+            {#if previewItem.visibility === 'locked'}<span class="mini-tag lock-pill">LOCKED</span>{/if}
+          </div>
           <button class="btn-mini" onclick={() => (previewItem = null)}>关闭</button>
         </div>
 
@@ -1091,7 +1150,10 @@
         </div>
 
         <div class="modal-meta mono">
-          <div><b>状态:</b> {previewItem.state} (Batch #{previewItem.batch_seq}) · <b>大小:</b> {fmtBytes(previewItem.size)}</div>
+          <div><b>状态:</b> {previewItem.state} (Batch #{previewItem.batch_seq}) · <b>可见性:</b> {previewItem.visibility} · <b>大小:</b> {fmtBytes(previewItem.size)}</div>
+          {#if previewItem.live_video_id}
+            <div><b>实况伴生视频 ID:</b> {previewItem.live_video_id}</div>
+          {/if}
           <div><b>时间线:</b> 入队 {fmtTime(previewItem.queued_at)} / 拉取 {fmtTime(previewItem.pulled_at)} / 释放 {fmtTime(previewItem.freed_at)} / 归档 {fmtTime(previewItem.synced_at)}</div>
           {#if previewDetail}
             <div><b>拍摄时间:</b> {fmtTime(previewDetail.localDateTime)}</div>
@@ -1293,9 +1355,9 @@
   .stepper { display: flex; gap: 6px; font-size: 12px; color: var(--muted); flex-wrap: wrap; }
   .stepper .step-on { color: var(--peach); font-weight: 800; }
   .stepper .sep { opacity: 0.4; }
-  .limit-editor { display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--muted); flex-wrap: wrap; }
+  .limit-editor { display: flex; align-items: center; gap: 8px; font-size: 11px; color: var(--muted); flex-wrap: wrap; }
   .limit-editor select, .limit-editor input { padding: 3px 6px; background: var(--well); border: 1px solid var(--border); color: var(--text); border-radius: 4px; font-size: 11px; }
-  .limit-editor input { width: 56px; }
+  .limit-editor input[type='number'] { width: 56px; }
 
   .batch-bar { display: flex; justify-content: space-between; align-items: center; padding: 10px 12px; background: var(--well); border: 1px solid var(--border); border-radius: 6px; gap: 12px; flex-wrap: wrap; }
   .vol-progress { display: flex; height: 6px; background: var(--sky); border-radius: 99px; overflow: hidden; margin-top: 10px; opacity: 0.9; }
@@ -1303,7 +1365,7 @@
 
   .actions { display: flex; gap: 8px; flex-wrap: wrap; }
   .filter-bar { display: flex; justify-content: space-between; align-items: center; margin-top: 10px; flex-wrap: wrap; gap: 8px; }
-  .tabs, .pager { display: flex; gap: 4px; align-items: center; }
+  .tabs, .pager { display: flex; gap: 4px; align-items: center; flex-wrap: wrap; }
   .tabs button.tab-on { background: var(--lavender); color: var(--on-accent); border-color: var(--lavender); }
 
   button, .link-a { border: 1px solid var(--border); border-radius: 6px; padding: 5px 11px; font-size: 12px; font-weight: 600; cursor: pointer; background: var(--btn-bg); color: var(--text); text-decoration: none; display: inline-flex; align-items: center; }
@@ -1341,6 +1403,11 @@
   .thumb.freed { border-color: var(--green); }
   .thumb-open { width: 100%; height: 100%; padding: 0; border: 0; background: transparent; display: block; }
   .thumb-open img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .badge-tl { position: absolute; top: 4px; left: 4px; padding: 1px 5px; border-radius: 3px; font-size: 9px; font-weight: 800; pointer-events: none; }
+  .mini-tag { padding: 1px 5px; border-radius: 3px; font-size: 10px; font-weight: 700; margin-left: 5px; }
+  .live-pill { background: rgba(198, 160, 246, 0.88); color: #181926; }
+  .lock-pill { background: rgba(237, 135, 150, 0.88); color: #181926; }
+
   .skip-btn { position: absolute; top: 4px; right: 4px; padding: 2px 6px; font-size: 10px; background: rgba(24, 25, 38, 0.85); color: #cad3f5; border: 1px solid #494d64; opacity: 0; transition: opacity 0.15s; }
   .thumb:hover .skip-btn { opacity: 1; }
   .thumb-meta { position: absolute; inset: auto 0 0 0; padding: 3px 6px; font-size: 10px; background: rgba(24, 25, 38, 0.82); color: #cad3f5; display: flex; justify-content: space-between; pointer-events: none; }

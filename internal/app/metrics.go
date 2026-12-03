@@ -150,6 +150,7 @@ func (b *BandwidthMeter) Snapshot(window string, db *sql.DB) LiveMetrics {
 						bucketMap[ts] = by
 					}
 				}
+				_ = rows.Err()
 				rows.Close()
 			}
 		}
