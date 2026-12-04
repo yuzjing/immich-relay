@@ -221,6 +221,20 @@ func (a *Application) Run(ctx context.Context) error {
 		writeJSON(w, http.StatusOK, map[string]int{"reverted": count})
 	})
 
+	mux.HandleFunc("DELETE /api/batches/{seq}", func(w http.ResponseWriter, r *http.Request) {
+		m := resolveMgr(r)
+		seq, err := strconv.ParseInt(r.PathValue("seq"), 10, 64)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, errors.New("无效的批次序号"))
+			return
+		}
+		if err := m.PurgeBatch(seq, "manual"); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "purged"})
+	})
+
 	mux.HandleFunc("GET /api/batches/{seq}/items", func(w http.ResponseWriter, r *http.Request) {
 		m := resolveMgr(r)
 		seq, err := strconv.ParseInt(r.PathValue("seq"), 10, 64)

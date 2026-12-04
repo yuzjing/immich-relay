@@ -251,4 +251,9 @@ func insertAudit(db *sql.DB, slug, action, actor string, batchSeq int64, assetID
 		`INSERT INTO audit_events(user_slug, created_at, action, actor, batch_seq, asset_id, detail) VALUES(?,?,?,?,?,?,?)`,
 		slug, nowStr(), action, actor, batchSeq, assetID, detail,
 	)
+	_, _ = db.Exec(`
+		DELETE FROM audit_events
+		WHERE user_slug = ? AND id NOT IN (
+			SELECT id FROM audit_events WHERE user_slug = ? ORDER BY id DESC LIMIT 200
+		)`, slug, slug)
 }

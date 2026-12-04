@@ -614,13 +614,13 @@
     if (multiUserMode) await loadOverview(force);
   }
 
-  async function act(path: string, successText: string, body?: unknown) {
+  async function act(path: string, successText: string, body?: unknown, method: 'POST' | 'DELETE' = 'POST') {
     busy = true;
     errorMsg = '';
     notice = '';
     try {
       const res = await fetch(withUser(path), {
-        method: 'POST',
+        method: 'method',
         headers: body ? { 'Content-Type': 'application/json' } : undefined,
         body: body ? JSON.stringify(body) : undefined
       });
@@ -1454,6 +1454,17 @@
                             onclick={() => armConfirm(`rev-${b.batch_seq}`, () => act(`/api/batches/${b.batch_seq}/revert`, `已撤回 Batch #${b.batch_seq}`))}
                           >
                             {confirmKey === `rev-${b.batch_seq}` ? '确认撤回?' : '撤回标签'}
+                          </button>
+                        {/if}
+
+                        {#if (b.status === 'ROLLED_BACK' || b.status === 'REVERTED') && b.synced_count === 0}
+                          <button
+                            class="btn-mini btn-danger"
+                            class:armed={confirmKey === `purge-${b.batch_seq}`}
+                            disabled={busy}
+                            onclick={() => armConfirm(`purge-${b.batch_seq}`, () => act(`/api/batches/${b.batch_seq}`, `已清理作废批次 #${b.batch_seq}`, undefined, 'DELETE'))}
+                          >
+                            {confirmKey === `purge-${b.batch_seq}` ? '确认清理?' : '清理'}
                           </button>
                         {/if}
                       </td>
