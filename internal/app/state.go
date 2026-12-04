@@ -1,1560 +1,1836 @@
-package app
-
-import (
-	"bytes"
-	"context"
-	"database/sql"
-	"encoding/json"
-	"errors"
-	"fmt"
-	"log/slog"
-	"net/http"
-	"os"
-	"path/filepath"
-	"sort"
-	"strings"
-	"sync"
-	"time"
-
-	"github.com/yuzjing/immich-relay/internal/config"
-	"github.com/yuzjing/immich-relay/internal/plugin"
-)
-
-const (
-	StateQueued       = "QUEUED"
-	StatePulled       = "PULLED"
-	StateFreedOnPixel = "FREED_ON_PIXEL"
-	StateSynced       = "SYNCED"
-	StateSkipped      = "SKIPPED"
-	StateUnskipped    = "UNSKIPPED"
-	StateRolledBack   = "ROLLED_BACK"
-	StateReverted     = "REVERTED"
-)
-
-const (
-	statsCacheTTL         = 5 * time.Minute
-	maxPixelResidentBytes = int64(85) * 1024 * 1024 * 1024 // 128GB 手机最大安全驻留水位 85 GiB
-)
-
-type RelayLimits struct {
-	Mode          string `json:"mode"` // size | count | both
-	MaxBatchGB    int64  `json:"max_batch_gb"`
-	MaxBatchCount int    `json:"max_batch_count"`
-	LivePhotoMode string `json:"live_photo_mode"` // skip_live | still_only | pair
-	IncludeLocked bool   `json:"include_locked"`
-}
-
-type RelayItem struct {
-	RowID         int64  `json:"row_id"`
-	BatchSeq      int64  `json:"batch_seq"`
-	ID            string `json:"id"`
-	VirtualName   string `json:"virtual_name"`
-	OriginalName  string `json:"original_name"`
-	Type          string `json:"type"`
-	Visibility    string `json:"visibility"`
-	LiveVideoID   string `json:"live_video_id"`
-	IsLive        bool   `json:"is_live"`
-	Size          int64  `json:"size"`
-	FileCreatedAt string `json:"file_created_at"`
-	State         string `json:"state"`
-	QueuedAt      string `json:"queued_at"`
-	PulledAt      string `json:"pulled_at"`
-	FreedAt       string `json:"freed_at"`
-	SyncedAt      string `json:"synced_at"`
-}
-
-type BatchLease struct {
-	BatchSeq  int64       `json:"batch_seq"`
-	Status    string      `json:"status"`
-	Actor     string      `json:"actor"`
-	CreatedAt string      `json:"created_at"`
-	Items     []RelayItem `json:"items"`
-}
-
-type BatchSummary struct {
-	BatchSeq    int64  `json:"batch_seq"`
-	Status      string `json:"status"`
-	Actor       string `json:"actor"`
-	CreatedAt   string `json:"created_at"`
-	CommittedAt string `json:"committed_at"`
-	TotalCount  int    `json:"total_count"`
-	SyncedCount int    `json:"synced_count"`
-	TotalBytes  int64  `json:"total_bytes"`
-}
-
-type AuditEvent struct {
-	ID        int64  `json:"id"`
-	CreatedAt string `json:"created_at"`
-	Action    string `json:"action"`
-	Actor     string `json:"actor"`
-	BatchSeq  int64  `json:"batch_seq"`
-	AssetID   string `json:"asset_id"`
-	Detail    string `json:"detail"`
-}
-
-type YearTelemetry struct {
-	Year    int `json:"year"`
-	Synced  int `json:"synced"`
-	Queued  int `json:"queued"`
-	Pending int `json:"pending"`
-}
-
-type DailyThroughput struct {
-	Date  string `json:"date"`
-	Count int    `json:"count"`
-	Bytes int64  `json:"bytes"`
-}
-
-type MediaTelemetry struct {
-	ImagesSynced  int `json:"images_synced"`
-	ImagesPending int `json:"images_pending"`
-	VideosSynced  int `json:"videos_synced"`
-	VideosPending int `json:"videos_pending"`
-}
-
-type AutopilotConfig struct {
-	Enabled         bool   `json:"enabled"`
-	IntervalMinutes int    `json:"interval_minutes"`
-	WindowStartHour int    `json:"window_start_hour"`
-	WindowEndHour   int    `json:"window_end_hour"`
-	AutoCommitFreed bool   `json:"auto_commit_freed"`
-	AutoNextBatch   bool   `json:"auto_next_batch"`
-	LastRunAt       string `json:"last_run_at"`
-	LastResult      string `json:"last_result"`
-}
-
-type UserSummary struct {
-	Slug        string `json:"slug"`
-	DisplayName string `json:"display_name"`
-}
-
-type StatusSnapshot struct {
-	UserSlug           string            `json:"user_slug"`
-	UserName           string            `json:"user_name"`
-	ImmichExternalURL  string            `json:"immich_external_url"`
-	QueuedCount        int               `json:"queued_count"`
-	SyncedCount        int               `json:"synced_count"`
-	PendingCount       int               `json:"pending_count"`
-	SyncedLiveCount    int               `json:"synced_live_count"`
-	LivePendingCount   int               `json:"live_pending_count"`
-	LockedPendingCount int               `json:"locked_pending_count"`
-	SkippedCount       int               `json:"skipped_count"`
-	SyncedBytes        int64             `json:"synced_bytes"`
-	QueuedBytes        int64             `json:"queued_bytes"`
-	PendingBytes       int64             `json:"pending_bytes"`
-	ResidentCapGB      int64             `json:"resident_cap_gb"`
-	LimitMode          string            `json:"limit_mode"`
-	MaxBatchGB         int64             `json:"max_batch_gb"`
-	MaxBatchCount      int               `json:"max_batch_count"`
-	LivePhotoMode      string            `json:"live_photo_mode"`
-	IncludeLocked      bool              `json:"include_locked"`
-	WebDAVPrefix       string            `json:"webdav_prefix"`
-	WebDAVEnabled      bool              `json:"webdav_enabled"`
-	MetricsEnabled     bool              `json:"metrics_enabled"`
-	StatsCachedAt      time.Time         `json:"stats_cached_at"`
-	Media              MediaTelemetry    `json:"media"`
-	Yearly             []YearTelemetry   `json:"yearly"`
-	Daily              []DailyThroughput `json:"daily"`
-	Live               LiveMetrics       `json:"live"`
-	Autopilot          AutopilotConfig   `json:"autopilot"`
-	ActiveBatches      []BatchLease      `json:"active_batches"`
-	Batches            []BatchSummary    `json:"batches"`
-	RecentEvents       []AuditEvent      `json:"recent_events"`
-}
-
-type MemberOverview struct {
-	UserSlug     string `json:"user_slug"`
-	UserName     string `json:"user_name"`
-	SyncedCount  int    `json:"synced_count"`
-	QueuedCount  int    `json:"queued_count"`
-	PendingCount int    `json:"pending_count"`
-	SkippedCount int    `json:"skipped_count"`
-	SyncedBytes  int64  `json:"synced_bytes"`
-	PendingBytes int64  `json:"pending_bytes"`
-	ActiveItems  int    `json:"active_items"`
-}
-
-type GlobalOverview struct {
-	SyncedCount  int               `json:"synced_count"`
-	QueuedCount  int               `json:"queued_count"`
-	PendingCount int               `json:"pending_count"`
-	SkippedCount int               `json:"skipped_count"`
-	SyncedBytes  int64             `json:"synced_bytes"`
-	PendingBytes int64             `json:"pending_bytes"`
-	Live         LiveMetrics       `json:"live"`
-	Members      []MemberOverview  `json:"members"`
-	Daily        []DailyThroughput `json:"daily"`
-}
-
-type cachedImmichStats struct {
-	fetchedAt time.Time
-	queued    plugin.StatsBreakdown
-	synced    plugin.StatsBreakdown
-	pending   plugin.StatsBreakdown
-	skipped   int
-}
-
-type RelayManager struct {
-	mu          sync.RWMutex
-	slug        string
-	displayName string
-	cfg         *config.Config
-	immich      *plugin.ImmichClient
-	db          *sql.DB
-	meter       *BandwidthMeter
-	user        *plugin.UserMe
-	queuedTag   plugin.Tag
-	syncedTag   plugin.Tag
-	skipTag     plugin.Tag
-	limits      RelayLimits
-	autopilot   AutopilotConfig
-	cache       *cachedImmichStats
-}
-
-func InitManagers(ctx context.Context, cfg *config.Config, meter *BandwidthMeter) (map[string]*RelayManager, []*RelayManager, map[string]*RelayManager, *sql.DB, error) {
-	if err := os.MkdirAll(cfg.App.DataDir, 0o755); err != nil {
-		return nil, nil, nil, nil, fmt.Errorf("创建 data_dir 失败: %w", err)
-	}
-	db, err := openRelayDB(filepath.Join(cfg.App.DataDir, "relay.db"))
-	if err != nil {
-		return nil, nil, nil, nil, err
-	}
-
-	bySlug := make(map[string]*RelayManager)
-	byDAVUser := make(map[string]*RelayManager)
-	ordered := make([]*RelayManager, 0, len(cfg.Users))
-
-	for i, u := range cfg.Users {
-		if i == 0 && u.Slug != "default" {
-			_, _ = db.Exec(`UPDATE batches SET user_slug = ? WHERE user_slug = 'default'`, u.Slug)
-			_, _ = db.Exec(`UPDATE batch_items SET user_slug = ? WHERE user_slug = 'default'`, u.Slug)
-			_, _ = db.Exec(`UPDATE audit_events SET user_slug = ? WHERE user_slug = 'default'`, u.Slug)
-		}
-
-		client := plugin.NewImmichClient(cfg.Immich.BaseURL, u.ImmichAPIKey)
-		mgr, err := newRelayManager(ctx, db, cfg, u, client, meter)
-		if err != nil {
-			db.Close()
-			return nil, nil, nil, nil, fmt.Errorf("初始化用户 %s 失败: %w", u.Slug, err)
-		}
-		bySlug[u.Slug] = mgr
-		ordered = append(ordered, mgr)
-		if u.WebDAVUser != "" {
-			byDAVUser[u.WebDAVUser] = mgr
-		}
-	}
-	return bySlug, ordered, byDAVUser, db, nil
-}
-
-func newRelayManager(ctx context.Context, db *sql.DB, cfg *config.Config, uCfg config.UserAccountConfig, immich *plugin.ImmichClient, meter *BandwidthMeter) (*RelayManager, error) {
-	apCfg, err := loadAutopilotConfig(db, uCfg.Slug)
-	if err != nil {
-		return nil, err
-	}
-	lim, err := loadRelayLimits(db, uCfg.Slug, cfg.Relay.LimitMode, cfg.Relay.MaxBatchGB, cfg.Relay.MaxBatchCount, cfg.Relay.LivePhotoMode, cfg.Relay.IncludeLocked)
-	if err != nil {
-		return nil, err
-	}
-	me, err := immich.GetMe(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("连接 Immich 鉴权失败: %w", err)
-	}
-	qTag, err := immich.EnsureTag(ctx, cfg.Relay.QueuedTag)
-	if err != nil {
-		return nil, err
-	}
-	sTag, err := immich.EnsureTag(ctx, cfg.Relay.SyncedTag)
-	if err != nil {
-		return nil, err
-	}
-	kTag, err := immich.EnsureTag(ctx, cfg.Relay.SkipTag)
-	if err != nil {
-		return nil, err
-	}
-
-	disp := uCfg.DisplayName
-	if disp == "" {
-		disp = me.Name
-	}
-
-	slog.Info("用户中继实例就绪", "slug", uCfg.Slug, "display", disp, "live_mode", lim.LivePhotoMode, "include_locked", lim.IncludeLocked)
-	return &RelayManager{
-		slug:        uCfg.Slug,
-		displayName: disp,
-		cfg:         cfg,
-		immich:      immich,
-		db:          db,
-		meter:       meter,
-		user:        me,
-		queuedTag:   qTag,
-		syncedTag:   sTag,
-		skipTag:     kTag,
-		limits:      lim,
-		autopilot:   apCfg,
-	}, nil
-}
-
-func BuildGlobalOverview(ctx context.Context, ordered []*RelayManager, meter *BandwidthMeter, force bool, webdavOn, metricsOn bool) (*GlobalOverview, error) {
-	snaps := make([]*StatusSnapshot, len(ordered))
-	errs := make([]error, len(ordered))
-	var wg sync.WaitGroup
-	for i, m := range ordered {
-		wg.Add(1)
-		go func(idx int, mgr *RelayManager) {
-			defer wg.Done()
-			snaps[idx], errs[idx] = mgr.Status(ctx, force, "60s", 60, webdavOn, metricsOn)
-		}(i, m)
-	}
-	wg.Wait()
-	if err := errors.Join(errs...); err != nil {
-		return nil, err
-	}
-
-	ov := &GlobalOverview{
-		Live:    meter.Snapshot("60s", 60, ordered[0].db),
-		Members: make([]MemberOverview, 0, len(snaps)),
-	}
-	dailyMap := make(map[string]*DailyThroughput)
-
-	for _, s := range snaps {
-		ov.SyncedCount += s.SyncedCount
-		ov.QueuedCount += s.QueuedCount
-		ov.PendingCount += s.PendingCount
-		ov.SkippedCount += s.SkippedCount
-		ov.SyncedBytes += s.SyncedBytes
-		ov.PendingBytes += s.PendingBytes + s.QueuedBytes
-
-		activeN := 0
-		for _, b := range s.ActiveBatches {
-			for _, it := range b.Items {
-				if it.State == StateQueued || it.State == StatePulled || it.State == StateFreedOnPixel {
-					activeN++
-				}
-			}
-		}
-
-		ov.Members = append(ov.Members, MemberOverview{
-			UserSlug:     s.UserSlug,
-			UserName:     s.UserName,
-			SyncedCount:  s.SyncedCount,
-			QueuedCount:  s.QueuedCount,
-			PendingCount: s.PendingCount,
-			SkippedCount: s.SkippedCount,
-			SyncedBytes:  s.SyncedBytes,
-			PendingBytes: s.PendingBytes + s.QueuedBytes,
-			ActiveItems:  activeN,
-		})
-
-		for _, d := range s.Daily {
-			acc, ok := dailyMap[d.Date]
-			if !ok {
-				cp := d
-				dailyMap[d.Date] = &cp
-			} else {
-				acc.Count += d.Count
-				acc.Bytes += d.Bytes
-			}
-		}
-	}
-
-	ov.Daily = make([]DailyThroughput, 0, 14)
-	for i := 13; i >= 0; i-- {
-		d := time.Now().AddDate(0, 0, -i).Format("2006-01-02")
-		if v, ok := dailyMap[d]; ok {
-			ov.Daily = append(ov.Daily, *v)
-		} else {
-			ov.Daily = append(ov.Daily, DailyThroughput{Date: d})
-		}
-	}
-	return ov, nil
-}
-
-func (m *RelayManager) invalidateCacheLocked() {
-	m.cache = nil
-}
-
-func (m *RelayManager) Status(ctx context.Context, forceRefresh bool, window string, customMin int, webdavOn, metricsOn bool) (*StatusSnapshot, error) {
-	m.mu.RLock()
-	c := m.cache
-	incLocked := m.limits.IncludeLocked
-	m.mu.RUnlock()
-
-	if forceRefresh || c == nil || time.Since(c.fetchedAt) > statsCacheTTL {
-		var (
-			qStats, sStats, pStats, kStats plugin.StatsBreakdown
-			qErr, sErr, pErr, kErr         error
-			wg                             sync.WaitGroup
-		)
-		exclude := []string{m.queuedTag.ID, m.syncedTag.ID, m.skipTag.ID}
-		wg.Add(4)
-		go func() { defer wg.Done(); qStats, qErr = m.immich.StatsByTag(ctx, m.user.ID, m.queuedTag.ID, true) }()
-		go func() { defer wg.Done(); sStats, sErr = m.immich.StatsByTag(ctx, m.user.ID, m.syncedTag.ID, true) }()
-		go func() {
-			defer wg.Done()
-			pStats, pErr = m.immich.StatsPending(ctx, m.user.ID, exclude, m.cfg.Relay.SinceDate, incLocked)
-		}()
-		go func() { defer wg.Done(); kStats, kErr = m.immich.StatsByTag(ctx, m.user.ID, m.skipTag.ID, true) }()
-		wg.Wait()
-
-		if err := errors.Join(qErr, sErr, pErr, kErr); err != nil {
-			return nil, err
-		}
-		c = &cachedImmichStats{
-			fetchedAt: time.Now(),
-			queued:    qStats,
-			synced:    sStats,
-			pending:   pStats,
-			skipped:   kStats.Total,
-		}
-		m.mu.Lock()
-		m.cache = c
-		m.mu.Unlock()
-	}
-
-	yearSet := make(map[int]struct{})
-	for y := range c.synced.ByYear {
-		yearSet[y] = struct{}{}
-	}
-	for y := range c.queued.ByYear {
-		yearSet[y] = struct{}{}
-	}
-	for y := range c.pending.ByYear {
-		yearSet[y] = struct{}{}
-	}
-	years := make([]int, 0, len(yearSet))
-	for y := range yearSet {
-		years = append(years, y)
-	}
-	sort.Ints(years)
-	yearly := make([]YearTelemetry, 0, len(years))
-	for _, y := range years {
-		yearly = append(yearly, YearTelemetry{
-			Year:    y,
-			Synced:  c.synced.ByYear[y],
-			Queued:  c.queued.ByYear[y],
-			Pending: c.pending.ByYear[y],
-		})
-	}
-
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-
-	activeBatches, err := m.loadActiveBatchesLocked()
-	if err != nil {
-		return nil, err
-	}
-	batches, err := m.loadBatchSummariesLocked(25)
-	if err != nil {
-		return nil, err
-	}
-	daily, err := m.loadDailyThroughputLocked(14)
-	if err != nil {
-		return nil, err
-	}
-	events, err := m.loadRecentEventsLocked(25)
-	if err != nil {
-		return nil, err
-	}
-
-	return &StatusSnapshot{
-		UserSlug:           m.slug,
-		UserName:           m.displayName,
-		ImmichExternalURL:  m.cfg.Immich.ExternalURL,
-		QueuedCount:        c.queued.Total,
-		SyncedCount:        c.synced.Total,
-		PendingCount:       c.pending.Total,
-		SyncedLiveCount:    c.synced.LiveCount,
-		LivePendingCount:   c.pending.LiveCount,
-		LockedPendingCount: c.pending.LockedCount,
-		SkippedCount:       c.skipped,
-		SyncedBytes:        c.synced.Bytes,
-		QueuedBytes:        c.queued.Bytes,
-		PendingBytes:       c.pending.Bytes,
-		ResidentCapGB:      maxPixelResidentBytes / (1024 * 1024 * 1024),
-		LimitMode:          m.limits.Mode,
-		MaxBatchGB:         m.limits.MaxBatchGB,
-		MaxBatchCount:      m.limits.MaxBatchCount,
-		LivePhotoMode:      m.limits.LivePhotoMode,
-		IncludeLocked:      m.limits.IncludeLocked,
-		WebDAVPrefix:       m.cfg.WebDAV.Prefix,
-		WebDAVEnabled:      webdavOn,
-		MetricsEnabled:     metricsOn,
-		StatsCachedAt:      c.fetchedAt,
-		Media: MediaTelemetry{
-			ImagesSynced:  c.synced.Images,
-			ImagesPending: c.pending.Images + c.queued.Images,
-			VideosSynced:  c.synced.Videos,
-			VideosPending: c.pending.Videos + c.queued.Videos,
-		},
-		Yearly:        yearly,
-		Daily:         daily,
-		Live:          m.meter.Snapshot(window, customMin, m.db),
-		Autopilot:     m.autopilot,
-		ActiveBatches: activeBatches,
-		Batches:       batches,
-		RecentEvents:  events,
-	}, nil
-}
-
-func (m *RelayManager) UpdateLimits(in RelayLimits) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if in.Mode != "size" && in.Mode != "count" && in.Mode != "both" {
-		in.Mode = "size"
-	}
-	if in.LivePhotoMode != "skip_live" && in.LivePhotoMode != "still_only" && in.LivePhotoMode != "pair" {
-		in.LivePhotoMode = "still_only"
-	}
-	if in.MaxBatchGB < 1 {
-		in.MaxBatchGB = 1
-	}
-	if in.MaxBatchCount < 10 {
-		in.MaxBatchCount = 10
-	}
-	if err := saveRelayLimits(m.db, m.slug, in); err != nil {
-		return err
-	}
-	m.limits = in
-	m.invalidateCacheLocked()
-	insertAudit(m.db, m.slug, "LIMITS_UPDATED", "manual", 0, "", fmt.Sprintf("mode=%s gb=%d cnt=%d live=%s locked=%v", in.Mode, in.MaxBatchGB, in.MaxBatchCount, in.LivePhotoMode, in.IncludeLocked))
-	return nil
-}
-
-func (m *RelayManager) loadActiveBatchesLocked() ([]BatchLease, error) {
-	rows, err := m.db.Query(`SELECT seq, status, actor, created_at FROM batches WHERE user_slug = ? AND status = 'ACTIVE' ORDER BY seq ASC`, m.slug)
-	if err != nil {
-		return nil, err
-	}
-	headers := make([]BatchLease, 0)
-	for rows.Next() {
-		var b BatchLease
-		if err := rows.Scan(&b.BatchSeq, &b.Status, &b.Actor, &b.CreatedAt); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		headers = append(headers, b)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-
-	// 注意 SetMaxOpenConns(1)：必须在关闭 rows 后再依次查询子明细，防止连接死锁
-	for i := range headers {
-		items, err := m.queryBatchItemsLocked(headers[i].BatchSeq)
-		if err != nil {
-			return nil, err
-		}
-		headers[i].Items = items
-	}
-	return headers, nil
-}
-
-func (m *RelayManager) queryBatchItemsLocked(batchSeq int64) ([]RelayItem, error) {
-	rows, err := m.db.Query(`
-		SELECT row_id, batch_seq, asset_id, virtual_name, original_name, media_type,
-		       visibility, live_video_id, is_live,
-		       size_bytes, file_created_at, state, queued_at, pulled_at, freed_at, synced_at
-		FROM batch_items WHERE user_slug = ? AND batch_seq = ? ORDER BY row_id ASC`, m.slug, batchSeq)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	items := make([]RelayItem, 0)
-	for rows.Next() {
-		var it RelayItem
-		var isLiveInt int
-		if err := rows.Scan(
-			&it.RowID, &it.BatchSeq, &it.ID, &it.VirtualName, &it.OriginalName,
-			&it.Type, &it.Visibility, &it.LiveVideoID, &isLiveInt,
-			&it.Size, &it.FileCreatedAt, &it.State,
-			&it.QueuedAt, &it.PulledAt, &it.FreedAt, &it.SyncedAt,
-		); err != nil {
-			return nil, err
-		}
-		it.IsLive = isLiveInt != 0
-		items = append(items, it)
-	}
-	return items, rows.Err()
-}
-
-func (m *RelayManager) loadBatchSummariesLocked(limit int) ([]BatchSummary, error) {
-	rows, err := m.db.Query(`
-		SELECT b.seq, b.status, b.actor, b.created_at, b.committed_at,
-		       COUNT(i.row_id),
-		       COALESCE(SUM(CASE WHEN i.state = 'SYNCED' THEN 1 ELSE 0 END), 0),
-		       COALESCE(SUM(i.size_bytes), 0)
-		FROM batches b
-		LEFT JOIN batch_items i ON i.batch_seq = b.seq
-		WHERE b.user_slug = ?
-		GROUP BY b.seq
-		ORDER BY b.seq DESC LIMIT ?`, m.slug, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	out := make([]BatchSummary, 0)
-	for rows.Next() {
-		var s BatchSummary
-		if err := rows.Scan(&s.BatchSeq, &s.Status, &s.Actor, &s.CreatedAt, &s.CommittedAt, &s.TotalCount, &s.SyncedCount, &s.TotalBytes); err != nil {
-			return nil, err
-		}
-		out = append(out, s)
-	}
-	return out, rows.Err()
-}
-
-func (m *RelayManager) loadDailyThroughputLocked(days int) ([]DailyThroughput, error) {
-	dayMap := make(map[string]DailyThroughput)
-	cutoff := time.Now().AddDate(0, 0, -(days - 1)).Format("2006-01-02")
-
-	rows, err := m.db.Query(`
-		SELECT substr(synced_at, 1, 10) AS d, COUNT(*), COALESCE(SUM(size_bytes), 0)
-		FROM batch_items
-		WHERE user_slug = ? AND state = 'SYNCED' AND synced_at != '' AND substr(synced_at, 1, 10) >= ?
-		GROUP BY d ORDER BY d ASC`, m.slug, cutoff)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	for rows.Next() {
-		var dt DailyThroughput
-		if err := rows.Scan(&dt.Date, &dt.Count, &dt.Bytes); err != nil {
-			return nil, err
-		}
-		dayMap[dt.Date] = dt
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-
-	out := make([]DailyThroughput, 0, days)
-	for i := days - 1; i >= 0; i-- {
-		d := time.Now().AddDate(0, 0, -i).Format("2006-01-02")
-		if v, ok := dayMap[d]; ok {
-			out = append(out, v)
-		} else {
-			out = append(out, DailyThroughput{Date: d})
-		}
-	}
-	return out, nil
-}
-
-func (m *RelayManager) loadRecentEventsLocked(limit int) ([]AuditEvent, error) {
-	rows, err := m.db.Query(`SELECT id, created_at, action, actor, batch_seq, asset_id, detail FROM audit_events WHERE user_slug = ? ORDER BY id DESC LIMIT ?`, m.slug, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	out := make([]AuditEvent, 0)
-	for rows.Next() {
-		var ev AuditEvent
-		if err := rows.Scan(&ev.ID, &ev.CreatedAt, &ev.Action, &ev.Actor, &ev.BatchSeq, &ev.AssetID, &ev.Detail); err != nil {
-			return nil, err
-		}
-		out = append(out, ev)
-	}
-	return out, rows.Err()
-}
-
-func (m *RelayManager) GetBatchItems(batchSeq int64) ([]RelayItem, error) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return m.queryBatchItemsLocked(batchSeq)
-}
-
-func (m *RelayManager) TraceAssets(query, stateFilter string, limit int) ([]RelayItem, error) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-
-	q := "%" + strings.TrimSpace(query) + "%"
-	var (
-		rows *sql.Rows
-		err  error
-	)
-	if stateFilter != "" && stateFilter != "ALL" {
-		rows, err = m.db.Query(`
-			SELECT row_id, batch_seq, asset_id, virtual_name, original_name, media_type,
-			       visibility, live_video_id, is_live,
-			       size_bytes, file_created_at, state, queued_at, pulled_at, freed_at, synced_at
-			FROM batch_items
-			WHERE user_slug = ? AND state = ? AND (original_name LIKE ? OR asset_id LIKE ? OR virtual_name LIKE ?)
-			ORDER BY row_id DESC LIMIT ?`, m.slug, stateFilter, q, q, q, limit)
-	} else {
-		rows, err = m.db.Query(`
-			SELECT row_id, batch_seq, asset_id, virtual_name, original_name, media_type,
-			       visibility, live_video_id, is_live,
-			       size_bytes, file_created_at, state, queued_at, pulled_at, freed_at, synced_at
-			FROM batch_items
-			WHERE user_slug = ? AND (original_name LIKE ? OR asset_id LIKE ? OR virtual_name LIKE ?)
-			ORDER BY row_id DESC LIMIT ?`, m.slug, q, q, q, limit)
-	}
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	items := make([]RelayItem, 0)
-	for rows.Next() {
-		var it RelayItem
-		var isLiveInt int
-		if err := rows.Scan(
-			&it.RowID, &it.BatchSeq, &it.ID, &it.VirtualName, &it.OriginalName,
-			&it.Type, &it.Visibility, &it.LiveVideoID, &isLiveInt,
-			&it.Size, &it.FileCreatedAt, &it.State,
-			&it.QueuedAt, &it.PulledAt, &it.FreedAt, &it.SyncedAt,
-		); err != nil {
-			return nil, err
-		}
-		it.IsLive = isLiveInt != 0
-		items = append(items, it)
-	}
-	return items, rows.Err()
-}
-
-func (m *RelayManager) NextBatch(ctx context.Context, actor string) (*BatchLease, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	// 护栏 1：若还有尚未拉取完成的 QUEUED 项，先拉完再锁下一批
-	var queuedLeft int
-	if err := m.db.QueryRow(`
-		SELECT COUNT(*) FROM batch_items i
-		INNER JOIN batches b ON b.seq = i.batch_seq
-		WHERE i.user_slug = ? AND b.status = 'ACTIVE' AND i.state = 'QUEUED'`, m.slug).Scan(&queuedLeft); err != nil {
-		return nil, err
-	}
-	if queuedLeft > 0 {
-		return nil, fmt.Errorf("当前仍有 %d 项处于待拉取(QUEUED)状态，请先用 RoundSync 拉取后再锁下一批", queuedLeft)
-	}
-
-	// 护栏 2：检查跨活跃批次驻留在手机上的总字节数（防止塞爆 128GB 手机）
-	var residentBytes int64
-	if err := m.db.QueryRow(`
-		SELECT COALESCE(SUM(i.size_bytes), 0) FROM batch_items i
-		INNER JOIN batches b ON b.seq = i.batch_seq
-		WHERE i.user_slug = ? AND b.status = 'ACTIVE' AND i.state IN ('QUEUED', 'PULLED')`, m.slug).Scan(&residentBytes); err != nil {
-		return nil, err
-	}
-	headroom := maxPixelResidentBytes - residentBytes
-	if headroom < 256*1024*1024 {
-		return nil, fmt.Errorf("手机端活跃未释放总体积已达 %.1f GiB (安全水位 %d GiB)，请先在 Google Photos 释放空间", float64(residentBytes)/(1024*1024*1024), maxPixelResidentBytes/(1024*1024*1024))
-	}
-
-	mode := m.limits.Mode
-	liveMode := m.limits.LivePhotoMode
-	incLocked := m.limits.IncludeLocked
-	maxBytes := min(m.limits.MaxBatchGB*1024*1024*1024, headroom)
-	maxCount := m.limits.MaxBatchCount
-	hitLimit := func(nextBytes int64, curCount int) bool {
-		switch mode {
-		case "size":
-			return nextBytes > maxBytes || curCount >= 50000
-		case "count":
-			return nextBytes > headroom || curCount >= maxCount
-		default:
-			return nextBytes > maxBytes || curCount >= maxCount
-		}
-	}
-
-	exclude := []string{m.queuedTag.ID, m.syncedTag.ID, m.skipTag.ID}
-
-	var items []RelayItem
-	var totalBytes int64
-	cursor := ""
-
-	for !hitLimit(totalBytes, len(items)) {
-		assets, nextCursor, err := m.immich.SearchPendingChunk(ctx, exclude, m.cfg.Relay.SinceDate, cursor, 500)
-		if err != nil {
-			return nil, err
-		}
-		if len(assets) == 0 {
-			break
-		}
-
-		for _, a := range assets {
-			if a.IsTrashed || a.IsOffline || a.OwnerID != m.user.ID {
-				continue
-			}
-			if a.Visibility == "hidden" {
-				continue
-			}
-			if a.Visibility == "locked" && !incLocked {
-				continue
-			}
-
-			liveID := ""
-			if a.LivePhotoVideoID != nil {
-				liveID = *a.LivePhotoVideoID
-			}
-			isLive := liveID != ""
-			if isLive && liveMode == "skip_live" {
-				continue
-			}
-
-			sz := a.ExifInfo.FileSizeInByte
-			if sz <= 0 {
-				if headSz, err := m.immich.HeadAssetOriginalSize(ctx, a.ID); err == nil {
-					sz = headSz
-				}
-			}
-
-			var movSize int64
-			if isLive && liveMode == "pair" {
-				if headSz, err := m.immich.HeadAssetOriginalSize(ctx, liveID); err == nil {
-					movSize = headSz
-				}
-			}
-
-			addCount := 1
-			if isLive && liveMode == "pair" {
-				addCount = 2
-			}
-			if len(items) > 0 && hitLimit(totalBytes+sz+movSize, len(items)+addCount-1) {
-				goto done
-			}
-
-			shortID := a.ID
-			if len(shortID) > 8 {
-				shortID = shortID[:8]
-			}
-			cleanOrig := sanitizeName(a.OriginalFileName)
-			vis := a.Visibility
-			if vis == "" {
-				vis = "timeline"
-			}
-
-			items = append(items, RelayItem{
-				ID:            a.ID,
-				VirtualName:   fmt.Sprintf("%s_%s", shortID, cleanOrig),
-				OriginalName:  a.OriginalFileName,
-				Type:          a.Type,
-				Visibility:    vis,
-				LiveVideoID:   liveID,
-				IsLive:        isLive,
-				Size:          sz,
-				FileCreatedAt: a.FileCreatedAt.Format(time.RFC3339),
-				State:         StateQueued,
-			})
-			totalBytes += sz
-
-			if isLive && liveMode == "pair" {
-				stem := strings.TrimSuffix(cleanOrig, filepath.Ext(cleanOrig))
-				items = append(items, RelayItem{
-					ID:            liveID,
-					VirtualName:   fmt.Sprintf("%s_%s.MOV", shortID, stem),
-					OriginalName:  fmt.Sprintf("%s.MOV (Live)", stem),
-					Type:          "VIDEO",
-					Visibility:    "hidden",
-					LiveVideoID:   "",
-					IsLive:        true,
-					Size:          movSize,
-					FileCreatedAt: a.FileCreatedAt.Format(time.RFC3339),
-					State:         StateQueued,
-				})
-				totalBytes += movSize
-			}
-		}
-		if nextCursor == "" {
-			break
-		}
-		cursor = nextCursor
-	}
-
-done:
-	if len(items) == 0 {
-		return nil, nil
-	}
-
-	ids := make([]string, len(items))
-	for i, it := range items {
-		ids[i] = it.ID
-	}
-	if err := m.immich.TagAssets(ctx, m.queuedTag.ID, ids); err != nil {
-		return nil, fmt.Errorf("打标 gphotos-queued 失败: %w", err)
-	}
-
-	ts := nowStr()
-	tx, err := m.db.Begin()
-	if err != nil {
-		return nil, err
-	}
-	res, err := tx.Exec(`INSERT INTO batches(user_slug, status, actor, created_at) VALUES(?, 'ACTIVE', ?, ?)`, m.slug, actor, ts)
-	if err != nil {
-		_ = tx.Rollback()
-		return nil, err
-	}
-	seq, err := res.LastInsertId()
-	if err != nil {
-		_ = tx.Rollback()
-		return nil, err
-	}
-
-	stmt, err := tx.Prepare(`
-		INSERT INTO batch_items(user_slug, batch_seq, asset_id, virtual_name, original_name, media_type, visibility, live_video_id, is_live, size_bytes, file_created_at, state, queued_at)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`)
-	if err != nil {
-		_ = tx.Rollback()
-		return nil, err
-	}
-	for i := range items {
-		items[i].BatchSeq = seq
-		items[i].QueuedAt = ts
-		isLiveInt := 0
-		if items[i].IsLive {
-			isLiveInt = 1
-		}
-		if _, err := stmt.Exec(m.slug, seq, items[i].ID, items[i].VirtualName, items[i].OriginalName, items[i].Type, items[i].Visibility, items[i].LiveVideoID, isLiveInt, items[i].Size, items[i].FileCreatedAt, StateQueued, ts); err != nil {
-			stmt.Close()
-			_ = tx.Rollback()
-			return nil, err
-		}
-	}
-	stmt.Close()
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-
-	insertAudit(m.db, m.slug, "BATCH_CREATED", actor, seq, "", fmt.Sprintf("%d items, %d bytes (mode=%s, live=%s)", len(items), totalBytes, mode, liveMode))
-	m.invalidateCacheLocked()
-
-	loaded, err := m.queryBatchItemsLocked(seq)
-	if err != nil {
-		return nil, err
-	}
-	return &BatchLease{BatchSeq: seq, Status: "ACTIVE", Actor: actor, CreatedAt: ts, Items: loaded}, nil
-}
-
-// CommitBatch batchSeq==0 时跨所有活跃批次提交 FREED_ON_PIXEL；指定 batchSeq>0 时提交该特定批次
-func (m *RelayManager) CommitBatch(ctx context.Context, batchSeq int64, onlyFreed bool, actor string) (int, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	batches, err := m.loadActiveBatchesLocked()
-	if err != nil || len(batches) == 0 {
-		return 0, err
-	}
-
-	type commitTarget struct {
-		seq int64
-		id  string
-	}
-	var targets []commitTarget
-	remainBySeq := make(map[int64]int)
-
-	for _, b := range batches {
-		if batchSeq > 0 && b.BatchSeq != batchSeq {
-			continue
-		}
-		for _, it := range b.Items {
-			switch it.State {
-			case StateFreedOnPixel:
-				targets = append(targets, commitTarget{seq: b.BatchSeq, id: it.ID})
-			case StateQueued, StatePulled:
-				if !onlyFreed {
-					targets = append(targets, commitTarget{seq: b.BatchSeq, id: it.ID})
-				} else {
-					remainBySeq[b.BatchSeq]++
-				}
-			}
-		}
-	}
-
-	if len(targets) == 0 {
-		return 0, nil
-	}
-
-	targetIDs := make([]string, len(targets))
-	touchedSeqs := make(map[int64]struct{})
-	for i, t := range targets {
-		targetIDs[i] = t.id
-		touchedSeqs[t.seq] = struct{}{}
-	}
-
-	if err := m.immich.TagAssets(ctx, m.syncedTag.ID, targetIDs); err != nil {
-		return 0, fmt.Errorf("打标 gphotos-synced 失败: %w", err)
-	}
-	if err := m.immich.UntagAssets(ctx, m.queuedTag.ID, targetIDs); err != nil {
-		return 0, fmt.Errorf("移除 gphotos-queued 失败: %w", err)
-	}
-
-	ts := nowStr()
-	tx, err := m.db.Begin()
-	if err != nil {
-		return 0, err
-	}
-	stmt, err := tx.Prepare(`UPDATE batch_items SET state = ?, synced_at = ? WHERE user_slug = ? AND batch_seq = ? AND asset_id = ?`)
-	if err != nil {
-		_ = tx.Rollback()
-		return 0, err
-	}
-	for _, t := range targets {
-		if _, err := stmt.Exec(StateSynced, ts, m.slug, t.seq, t.id); err != nil {
-			stmt.Close()
-			_ = tx.Rollback()
-			return 0, err
-		}
-	}
-	stmt.Close()
-
-	for seq := range touchedSeqs {
-		if remainBySeq[seq] == 0 {
-			if _, err := tx.Exec(`UPDATE batches SET status = 'COMMITTED', committed_at = ? WHERE seq = ?`, ts, seq); err != nil {
-				_ = tx.Rollback()
-				return 0, err
-			}
-			insertAudit(m.db, m.slug, "BATCH_COMMITTED", actor, seq, "", fmt.Sprintf("batch #%d fully committed", seq))
-		} else {
-			insertAudit(m.db, m.slug, "BATCH_PARTIAL_COMMITTED", actor, seq, "", fmt.Sprintf("batch #%d partial committed (%d left)", seq, remainBySeq[seq]))
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		return 0, err
-	}
-
-	m.invalidateCacheLocked()
-	return len(targets), nil
-}
-
-// CommitSelected 仅提交用户手动挑选的特定 assetIDs，其余资产继续留在原活跃批次中
-func (m *RelayManager) CommitSelected(ctx context.Context, assetIDs []string, actor string) (int, error) {
-	if len(assetIDs) == 0 {
-		return 0, nil
-	}
-	want := make(map[string]bool, len(assetIDs))
-	for _, id := range assetIDs {
-		if id != "" {
-			want[id] = true
-		}
-	}
-
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	batches, err := m.loadActiveBatchesLocked()
-	if err != nil || len(batches) == 0 {
-		return 0, err
-	}
-
-	type commitTarget struct {
-		seq int64
-		id  string
-	}
-	var targets []commitTarget
-	remainBySeq := make(map[int64]int)
-	touchedSeqs := make(map[int64]struct{})
-
-	for _, b := range batches {
-		for _, it := range b.Items {
-			if it.State != StateQueued && it.State != StatePulled && it.State != StateFreedOnPixel {
-				continue
-			}
-			if want[it.ID] {
-				targets = append(targets, commitTarget{seq: b.BatchSeq, id: it.ID})
-				touchedSeqs[b.BatchSeq] = struct{}{}
-			} else {
-				remainBySeq[b.BatchSeq]++
-			}
-		}
-	}
-
-	if len(targets) == 0 {
-		return 0, nil
-	}
-
-	targetIDs := make([]string, len(targets))
-	for i, t := range targets {
-		targetIDs[i] = t.id
-	}
-
-	if err := m.immich.TagAssets(ctx, m.syncedTag.ID, targetIDs); err != nil {
-		return 0, fmt.Errorf("打标 gphotos-synced 失败: %w", err)
-	}
-	if err := m.immich.UntagAssets(ctx, m.queuedTag.ID, targetIDs); err != nil {
-		return 0, fmt.Errorf("移除 gphotos-queued 失败: %w", err)
-	}
-
-	ts := nowStr()
-	tx, err := m.db.Begin()
-	if err != nil {
-		return 0, err
-	}
-	stmt, err := tx.Prepare(`UPDATE batch_items SET state = ?, synced_at = ? WHERE user_slug = ? AND batch_seq = ? AND asset_id = ?`)
-	if err != nil {
-		_ = tx.Rollback()
-		return 0, err
-	}
-	for _, t := range targets {
-		if _, err := stmt.Exec(StateSynced, ts, m.slug, t.seq, t.id); err != nil {
-			stmt.Close()
-			_ = tx.Rollback()
-			return 0, err
-		}
-	}
-	stmt.Close()
-
-	for seq := range touchedSeqs {
-		if remainBySeq[seq] == 0 {
-			if _, err := tx.Exec(`UPDATE batches SET status = 'COMMITTED', committed_at = ? WHERE seq = ?`, ts, seq); err != nil {
-				_ = tx.Rollback()
-				return 0, err
-			}
-			insertAudit(m.db, m.slug, "BATCH_COMMITTED", actor, seq, "", fmt.Sprintf("batch #%d fully committed via selection", seq))
-		} else {
-			insertAudit(m.db, m.slug, "BATCH_PARTIAL_COMMITTED", actor, seq, "", fmt.Sprintf("batch #%d selected commit (%d left)", seq, remainBySeq[seq]))
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		return 0, err
-	}
-
-	m.invalidateCacheLocked()
-	return len(targets), nil
-}
-
-// SkipBatchAssets 批量将挑选的资产永久跳过 (gphotos-skip)
-func (m *RelayManager) SkipBatchAssets(ctx context.Context, assetIDs []string, actor string) (int, error) {
-	if len(assetIDs) == 0 {
-		return 0, nil
-	}
-	want := make(map[string]bool, len(assetIDs))
-	for _, id := range assetIDs {
-		if id != "" {
-			want[id] = true
-		}
-	}
-
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	batches, err := m.loadActiveBatchesLocked()
-	if err != nil || len(batches) == 0 {
-		return 0, err
-	}
-
-	var targetIDs []string
-	touchedSeqs := make(map[int64]struct{})
-	remainBySeq := make(map[int64]int)
-
-	for _, b := range batches {
-		for _, it := range b.Items {
-			if it.State != StateQueued && it.State != StatePulled && it.State != StateFreedOnPixel {
-				continue
-			}
-			if want[it.ID] {
-				targetIDs = append(targetIDs, it.ID)
-				touchedSeqs[b.BatchSeq] = struct{}{}
-			} else {
-				remainBySeq[b.BatchSeq]++
-			}
-		}
-	}
-
-	if len(targetIDs) == 0 {
-		return 0, nil
-	}
-
-	if err := m.immich.TagAssets(ctx, m.skipTag.ID, targetIDs); err != nil {
-		return 0, err
-	}
-	_ = m.immich.UntagAssets(ctx, m.queuedTag.ID, targetIDs)
-
-	ts := nowStr()
-	for seq := range touchedSeqs {
-		for _, id := range targetIDs {
-			_, _ = m.db.Exec(`UPDATE batch_items SET state = ? WHERE user_slug = ? AND batch_seq = ? AND asset_id = ?`, StateSkipped, m.slug, seq, id)
-		}
-		if remainBySeq[seq] == 0 {
-			_, _ = m.db.Exec(`UPDATE batches SET status = 'COMMITTED', committed_at = ? WHERE seq = ?`, ts, seq)
-		}
-		insertAudit(m.db, m.slug, "ASSET_BATCH_SKIPPED", actor, seq, "", fmt.Sprintf("skipped %d items", len(targetIDs)))
-	}
-
-	m.invalidateCacheLocked()
-	return len(targetIDs), nil
-}
-
-func (m *RelayManager) RollbackBatch(ctx context.Context, batchSeq int64, actor string) (int, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	batches, err := m.loadActiveBatchesLocked()
-	if err != nil || len(batches) == 0 {
-		return 0, err
-	}
-
-	var target *BatchLease
-	for i := range batches {
-		if batchSeq == 0 || batches[i].BatchSeq == batchSeq {
-			target = &batches[i]
-			if batchSeq > 0 {
-				break
-			}
-		}
-	}
-	if target == nil {
-		return 0, errors.New("未找到可回滚的活跃批次")
-	}
-
-	var rollbackIDs []string
-	for _, it := range target.Items {
-		if it.State == StateQueued || it.State == StatePulled || it.State == StateFreedOnPixel {
-			rollbackIDs = append(rollbackIDs, it.ID)
-		}
-	}
-	if len(rollbackIDs) > 0 {
-		if err := m.immich.UntagAssets(ctx, m.queuedTag.ID, rollbackIDs); err != nil {
-			return 0, err
-		}
-	}
-
-	ts := nowStr()
-	if _, err := m.db.Exec(`UPDATE batch_items SET state = ? WHERE user_slug = ? AND batch_seq = ? AND state IN ('QUEUED','PULLED','FREED_ON_PIXEL')`, StateRolledBack, m.slug, target.BatchSeq); err != nil {
-		return 0, err
-	}
-	if _, err := m.db.Exec(`UPDATE batches SET status = 'ROLLED_BACK', committed_at = ? WHERE seq = ?`, ts, target.BatchSeq); err != nil {
-		return 0, err
-	}
-
-	insertAudit(m.db, m.slug, "BATCH_ROLLED_BACK", actor, target.BatchSeq, "", fmt.Sprintf("rolled back %d items", len(rollbackIDs)))
-	m.invalidateCacheLocked()
-	return len(rollbackIDs), nil
-}
-
-func (m *RelayManager) RevertBatch(ctx context.Context, batchSeq int64, actor string) (int, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	var status string
-	if err := m.db.QueryRow(`SELECT status FROM batches WHERE user_slug = ? AND seq = ?`, m.slug, batchSeq).Scan(&status); err != nil {
-		return 0, errors.New("未找到对应批次")
-	}
-	if status != "COMMITTED" && status != "ACTIVE" {
-		return 0, fmt.Errorf("批次当前状态为 %s，无法撤回", status)
-	}
-
-	rows, err := m.db.Query(`SELECT asset_id FROM batch_items WHERE user_slug = ? AND batch_seq = ? AND state = 'SYNCED'`, m.slug, batchSeq)
-	if err != nil {
-		return 0, err
-	}
-	var syncedIDs []string
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			rows.Close()
-			return 0, err
-		}
-		syncedIDs = append(syncedIDs, id)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return 0, err
-	}
-
-	if len(syncedIDs) == 0 {
-		return 0, errors.New("该批次没有可撤回的已同步资产")
-	}
-
-	if err := m.immich.UntagAssets(ctx, m.syncedTag.ID, syncedIDs); err != nil {
-		return 0, fmt.Errorf("撤回移除 gphotos-synced 失败: %w", err)
-	}
-
-	if _, err := m.db.Exec(`UPDATE batch_items SET state = ?, synced_at = '' WHERE user_slug = ? AND batch_seq = ? AND state = 'SYNCED'`, StateReverted, m.slug, batchSeq); err != nil {
-		return 0, err
-	}
-	if status == "COMMITTED" {
-		if _, err := m.db.Exec(`UPDATE batches SET status = 'REVERTED' WHERE seq = ?`, batchSeq); err != nil {
-			return 0, err
-		}
-	}
-
-	insertAudit(m.db, m.slug, "BATCH_REVERTED", actor, batchSeq, "", fmt.Sprintf("reverted %d synced items back to pending", len(syncedIDs)))
-	m.invalidateCacheLocked()
-	return len(syncedIDs), nil
-}
-
-func (m *RelayManager) SkipAsset(ctx context.Context, assetID, actor string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	if err := m.immich.TagAssets(ctx, m.skipTag.ID, []string{assetID}); err != nil {
-		return err
-	}
-	_ = m.immich.UntagAssets(ctx, m.queuedTag.ID, []string{assetID})
-
-	var batchSeq int64
-	err := m.db.QueryRow(`
-		SELECT i.batch_seq FROM batch_items i
-		INNER JOIN batches b ON b.seq = i.batch_seq
-		WHERE i.user_slug = ? AND i.asset_id = ? AND b.status = 'ACTIVE' AND i.state IN ('QUEUED','PULLED','FREED_ON_PIXEL')
-		LIMIT 1`, m.slug, assetID).Scan(&batchSeq)
-	if err == nil {
-		if _, err := m.db.Exec(`UPDATE batch_items SET state = ? WHERE user_slug = ? AND batch_seq = ? AND asset_id = ?`, StateSkipped, m.slug, batchSeq, assetID); err != nil {
-			return err
-		}
-		var left int
-		_ = m.db.QueryRow(`SELECT COUNT(*) FROM batch_items WHERE batch_seq = ? AND state IN ('QUEUED','PULLED','FREED_ON_PIXEL')`, batchSeq).Scan(&left)
-		if left == 0 {
-			_, _ = m.db.Exec(`UPDATE batches SET status = 'COMMITTED', committed_at = ? WHERE seq = ?`, nowStr(), batchSeq)
-		}
-		insertAudit(m.db, m.slug, "ASSET_SKIPPED", actor, batchSeq, assetID, "marked gphotos-skip")
-	}
-	m.invalidateCacheLocked()
-	return nil
-}
-
-func (m *RelayManager) UnskipAsset(ctx context.Context, assetID, actor string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	if err := m.immich.UntagAssets(ctx, m.skipTag.ID, []string{assetID}); err != nil {
-		return err
-	}
-	_, _ = m.db.Exec(`UPDATE batch_items SET state = ? WHERE user_slug = ? AND asset_id = ? AND state = ?`, StateUnskipped, m.slug, assetID, StateSkipped)
-	insertAudit(m.db, m.slug, "ASSET_UNSKIPPED", actor, 0, assetID, "removed gphotos-skip")
-	m.invalidateCacheLocked()
-	return nil
-}
-
-// WebDAV 统一池：返回所有 ACTIVE 批次里的 QUEUED 和 PULLED 资产
-func (m *RelayManager) ListActiveDAVItems() []RelayItem {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-
-	rows, err := m.db.Query(`
-		SELECT i.row_id, i.batch_seq, i.asset_id, i.virtual_name, i.original_name, i.media_type,
-		       i.visibility, i.live_video_id, i.is_live,
-		       i.size_bytes, i.file_created_at, i.state, i.queued_at, i.pulled_at, i.freed_at, i.synced_at
-		FROM batch_items i
-		INNER JOIN batches b ON b.seq = i.batch_seq
-		WHERE i.user_slug = ? AND b.status = 'ACTIVE' AND i.state IN ('QUEUED', 'PULLED')
-		ORDER BY i.row_id ASC`, m.slug)
-	if err != nil {
-		return nil
-	}
-	defer rows.Close()
-
-	out := make([]RelayItem, 0)
-	for rows.Next() {
-		var it RelayItem
-		var isLiveInt int
-		if err := rows.Scan(
-			&it.RowID, &it.BatchSeq, &it.ID, &it.VirtualName, &it.OriginalName,
-			&it.Type, &it.Visibility, &it.LiveVideoID, &isLiveInt,
-			&it.Size, &it.FileCreatedAt, &it.State,
-			&it.QueuedAt, &it.PulledAt, &it.FreedAt, &it.SyncedAt,
-		); err == nil {
-			it.IsLive = isLiveInt != 0
-			out = append(out, it)
-		}
-	}
-	_ = rows.Err()
-	return out
-}
-
-func (m *RelayManager) FindActiveDAVItem(name string) (RelayItem, bool) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-
-	var it RelayItem
-	var isLiveInt int
-	err := m.db.QueryRow(`
-		SELECT i.row_id, i.batch_seq, i.asset_id, i.virtual_name, i.original_name, i.media_type,
-		       i.visibility, i.live_video_id, i.is_live,
-		       i.size_bytes, i.file_created_at, i.state, i.queued_at, i.pulled_at, i.freed_at, i.synced_at
-		FROM batch_items i
-		INNER JOIN batches b ON b.seq = i.batch_seq
-		WHERE i.user_slug = ? AND b.status = 'ACTIVE' AND i.virtual_name = ? AND i.state IN ('QUEUED', 'PULLED')
-		LIMIT 1`, m.slug, name).Scan(
-		&it.RowID, &it.BatchSeq, &it.ID, &it.VirtualName, &it.OriginalName,
-		&it.Type, &it.Visibility, &it.LiveVideoID, &isLiveInt,
-		&it.Size, &it.FileCreatedAt, &it.State,
-		&it.QueuedAt, &it.PulledAt, &it.FreedAt, &it.SyncedAt,
-	)
-	if err != nil {
-		return RelayItem{}, false
-	}
-	it.IsLive = isLiveInt != 0
-	return it, true
-}
-
-func (m *RelayManager) MarkPulled(batchSeq int64, assetID string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	_, _ = m.db.Exec(
-		`UPDATE batch_items SET state = ?, pulled_at = ? WHERE user_slug = ? AND batch_seq = ? AND asset_id = ? AND state = ?`,
-		StatePulled, nowStr(), m.slug, batchSeq, assetID, StateQueued,
-	)
-}
-
-func (m *RelayManager) MarkFreedByDAVName(name string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	var (
-		batchSeq int64
-		assetID  string
-		origName string
-		state    string
-	)
-	err := m.db.QueryRow(`
-		SELECT i.batch_seq, i.asset_id, i.original_name, i.state
-		FROM batch_items i
-		INNER JOIN batches b ON b.seq = i.batch_seq
-		WHERE i.user_slug = ? AND b.status = 'ACTIVE' AND i.virtual_name = ?
-		LIMIT 1`, m.slug, name).Scan(&batchSeq, &assetID, &origName, &state)
-	if errors.Is(err, sql.ErrNoRows) {
-		return os.ErrNotExist
-	}
-	if err != nil {
-		return err
-	}
-	if state != StatePulled && state != StateFreedOnPixel {
-		return os.ErrPermission
-	}
-	if state == StatePulled {
-		if _, err := m.db.Exec(
-			`UPDATE batch_items SET state = ?, freed_at = ? WHERE user_slug = ? AND batch_seq = ? AND asset_id = ?`,
-			StateFreedOnPixel, nowStr(), m.slug, batchSeq, assetID,
-		); err != nil {
-			return err
-		}
-		insertAudit(m.db, m.slug, "ASSET_FREED", "webdav", batchSeq, assetID, origName)
-	}
-	return nil
-}
-
-func (m *RelayManager) UpdateAutopilot(cfg AutopilotConfig) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	if cfg.IntervalMinutes < 5 {
-		cfg.IntervalMinutes = 5
-	}
-	cfg.WindowStartHour = max(0, min(23, cfg.WindowStartHour))
-	cfg.WindowEndHour = max(0, min(23, cfg.WindowEndHour))
-	cfg.LastRunAt = m.autopilot.LastRunAt
-	cfg.LastResult = m.autopilot.LastResult
-
-	if err := saveAutopilotConfig(m.db, m.slug, cfg); err != nil {
-		return err
-	}
-	m.autopilot = cfg
-	insertAudit(m.db, m.slug, "AUTOPILOT_UPDATED", "manual", 0, "", fmt.Sprintf("enabled=%v every=%dm window=%02d-%02d", cfg.Enabled, cfg.IntervalMinutes, cfg.WindowStartHour, cfg.WindowEndHour))
-	return nil
-}
-
-func (m *RelayManager) RunAutopilotCycle(ctx context.Context, force bool) (string, error) {
-	m.mu.RLock()
-	ap := m.autopilot
-	m.mu.RUnlock()
-
-	if !force {
-		if !ap.Enabled {
-			return "disabled", nil
-		}
-		if !inHourWindow(time.Now().Hour(), ap.WindowStartHour, ap.WindowEndHour) {
-			return "outside window", nil
-		}
-		if ap.LastRunAt != "" {
-			if last, err := time.Parse(time.RFC3339, ap.LastRunAt); err == nil {
-				if time.Since(last) < time.Duration(ap.IntervalMinutes)*time.Minute {
-					return "cooldown", nil
-				}
-			}
-		}
-	}
-
-	var msgs []string
-	if ap.AutoCommitFreed {
-		if n, err := m.CommitBatch(ctx, 0, true, "autopilot"); err != nil {
-			m.recordAutopilotRun("commit err: " + err.Error())
-			m.notifyWebhook("autopilot_error", err.Error())
-			return "", err
-		} else if n > 0 {
-			msgs = append(msgs, fmt.Sprintf("自动提交已释放 %d 项", n))
-		}
-	}
-
-	if ap.AutoNextBatch {
-		// 无人值守巡航保持保守：仅在无任何活跃批次时才自动锁定下一批
-		m.mu.RLock()
-		actives, _ := m.loadActiveBatchesLocked()
-		m.mu.RUnlock()
-		if len(actives) == 0 {
-			b, err := m.NextBatch(ctx, "autopilot")
-			if err != nil {
-				m.recordAutopilotRun("next batch err: " + err.Error())
-				m.notifyWebhook("autopilot_error", err.Error())
-				return "", err
-			}
-			if b != nil {
-				msgs = append(msgs, fmt.Sprintf("自动锁定 Batch #%d (%d 项)", b.BatchSeq, len(b.Items)))
-			} else {
-				msgs = append(msgs, "无新增待同步资产")
-			}
-		}
-	}
-
-	summary := "巡航检查完成 (无变更)"
-	if len(msgs) > 0 {
-		summary = strings.Join(msgs, "; ")
-		m.notifyWebhook("autopilot_sync", summary)
-	}
-	m.recordAutopilotRun(summary)
-	return summary, nil
-}
-
-func (m *RelayManager) recordAutopilotRun(res string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.autopilot.LastRunAt = nowStr()
-	m.autopilot.LastResult = res
-	_ = saveAutopilotConfig(m.db, m.slug, m.autopilot)
-}
-
-func (m *RelayManager) notifyWebhook(event, message string) {
-	if m.cfg.Notify.WebhookURL == "" {
-		return
-	}
-	payload, _ := json.Marshal(map[string]string{
-		"event":   event,
-		"user":    m.displayName,
-		"message": message,
-		"time":    nowStr(),
-	})
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, m.cfg.Notify.WebhookURL, bytes.NewReader(payload))
-	if err != nil {
-		return
-	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := http.DefaultClient.Do(req)
-	if err == nil {
-		resp.Body.Close()
-	}
-}
-
-func inHourWindow(now, start, end int) bool {
-	if start == end {
-		return true
-	}
-	if start < end {
-		return now >= start && now < end
-	}
-	return now >= start || now < end
-}
-
-func sanitizeName(name string) string {
-	name = filepath.Base(strings.ReplaceAll(name, "\\", "/"))
-	name = strings.ReplaceAll(name, "/", "_")
-	if name == "" || name == "." || name == ".." {
-		return "asset.bin"
-	}
-	return name
-}
+<script lang="ts">
+  type ThemeMode = 'auto' | 'dark' | 'light';
+  type LiveWindow = '60s' | '15m' | '1h' | '6h' | '24h' | '7d' | 'custom';
+  type LimitMode = 'size' | 'count' | 'both';
+  type LivePhotoMode = 'skip_live' | 'still_only' | 'pair';
+
+  interface UserSummary {
+    slug: string;
+    display_name: string;
+  }
+
+  interface SpeedPoint {
+    label: string;
+    mbps: number;
+    bytes: number;
+  }
+
+  interface LiveMetrics {
+    window: LiveWindow;
+    custom_minutes: number;
+    current_mbps: number;
+    peak_mbps: number;
+    window_total_bytes: number;
+    active_streams: number;
+    total_streamed_bytes: number;
+    series: SpeedPoint[];
+  }
+
+  interface MemberOverview {
+    user_slug: string;
+    user_name: string;
+    synced_count: number;
+    queued_count: number;
+    pending_count: number;
+    skipped_count: number;
+    synced_bytes: number;
+    pending_bytes: number;
+    active_items: number;
+  }
+
+  interface GlobalOverview {
+    synced_count: number;
+    queued_count: number;
+    pending_count: number;
+    skipped_count: number;
+    synced_bytes: number;
+    pending_bytes: number;
+    live: LiveMetrics;
+    members: MemberOverview[];
+  }
+
+  interface RelayItem {
+    row_id: number;
+    batch_seq: number;
+    id: string;
+    virtual_name: string;
+    original_name: string;
+    type: string;
+    visibility: string;
+    live_video_id: string;
+    is_live: boolean;
+    size: number;
+    file_created_at: string;
+    state: string;
+    queued_at: string;
+    pulled_at: string;
+    freed_at: string;
+    synced_at: string;
+  }
+
+  interface AssetDetail {
+    id: string;
+    type: string;
+    visibility: string;
+    livePhotoVideoId?: string;
+    originalFileName: string;
+    originalPath: string;
+    localDateTime: string;
+  }
+
+  interface BatchLease {
+    batch_seq: number;
+    status: string;
+    actor: string;
+    created_at: string;
+    items: RelayItem[];
+  }
+
+  interface BatchSummary {
+    batch_seq: number;
+    status: string;
+    actor: string;
+    created_at: string;
+    committed_at: string;
+    total_count: number;
+    synced_count: number;
+    total_bytes: number;
+  }
+
+  interface YearTelemetry {
+    year: number;
+    synced: number;
+    queued: number;
+    pending: number;
+  }
+
+  interface MediaTelemetry {
+    images_synced: number;
+    images_pending: number;
+    videos_synced: number;
+    videos_pending: number;
+  }
+
+  interface AutopilotConfig {
+    enabled: boolean;
+    interval_minutes: number;
+    window_start_hour: number;
+    window_end_hour: number;
+    auto_commit_freed: boolean;
+    auto_next_batch: boolean;
+    last_run_at: string;
+    last_result: string;
+  }
+
+  interface StatusSnapshot {
+    user_slug: string;
+    user_name: string;
+    immich_external_url: string;
+    queued_count: number;
+    synced_count: number;
+    pending_count: number;
+    synced_live_count: number;
+    live_pending_count: number;
+    locked_pending_count: number;
+    skipped_count: number;
+    synced_bytes: number;
+    queued_bytes: number;
+    pending_bytes: number;
+    resident_cap_gb: number;
+    limit_mode: LimitMode;
+    max_batch_gb: number;
+    max_batch_count: number;
+    live_photo_mode: LivePhotoMode;
+    include_locked: boolean;
+    webdav_prefix: string;
+    webdav_enabled: boolean;
+    metrics_enabled: boolean;
+    stats_cached_at: string;
+    media: MediaTelemetry;
+    yearly: YearTelemetry[];
+    live: LiveMetrics;
+    autopilot: AutopilotConfig;
+    active_batches: BatchLease[];
+    batches: BatchSummary[];
+  }
+
+  let users = $state<UserSummary[]>([]);
+  let currentUserSlug = $state('');
+  let multiUserMode = $state(
+    typeof localStorage !== 'undefined' ? localStorage.getItem('relay_multi_mode') === '1' : false
+  );
+  let overview = $state<GlobalOverview | null>(null);
+  let status = $state<StatusSnapshot | null>(null);
+
+  let liveWindow = $state<LiveWindow>('60s');
+  let customMinutes = $state(180);
+  let live = $state<LiveMetrics>({
+    window: '60s',
+    custom_minutes: 180,
+    current_mbps: 0,
+    peak_mbps: 0,
+    window_total_bytes: 0,
+    active_streams: 0,
+    total_streamed_bytes: 0,
+    series: []
+  });
+
+  let busy = $state(false);
+  let errorMsg = $state('');
+  let notice = $state('');
+  let confirmKey = $state<string | null>(null);
+  let confirmTimer: number | undefined;
+
+  let theme = $state<ThemeMode>(
+    (typeof localStorage !== 'undefined' && (localStorage.getItem('relay_theme') as ThemeMode)) || 'auto'
+  );
+  let hoverYear = $state<YearTelemetry | null>(null);
+  let yearLogScale = $state(false);
+  let hoverSpeedIdx = $state<number | null>(null);
+  let hoverBatch = $state<BatchSummary | null>(null);
+
+  let selectedActiveSeq = $state(0);
+  let previewExpanded = $state(
+    typeof localStorage !== 'undefined' ? localStorage.getItem('relay_preview_open') !== '0' : true
+  );
+  let batchFilter = $state<'ALL' | 'QUEUED' | 'PULLED' | 'FREED_ON_PIXEL' | 'VIDEO' | 'LIVE'>('ALL');
+  let batchPage = $state(0);
+  const PAGE_SIZE = 40;
+
+  // 多选状态
+  let selectMode = $state(false);
+  let selectedIDs = $state<string[]>([]);
+  const selectedSet = $derived(new Set(selectedIDs));
+
+  let limitMode = $state<LimitMode>('size');
+  let limitGB = $state(50);
+  let limitCount = $state(5000);
+  let livePhotoMode = $state<LivePhotoMode>('still_only');
+  let includeLocked = $state(false);
+
+  let apDraft = $state<AutopilotConfig>({
+    enabled: false,
+    interval_minutes: 360,
+    window_start_hour: 1,
+    window_end_hour: 6,
+    auto_commit_freed: true,
+    auto_next_batch: true,
+    last_run_at: '',
+    last_result: ''
+  });
+
+  // 追溯与审计折叠/翻页状态
+  let auditExpanded = $state(true);
+  let batchHistPage = $state(0);
+  const HIST_PAGE_SIZE = 6;
+
+  let traceQuery = $state('');
+  let traceState = $state('ALL');
+  let traceResults = $state<RelayItem[]>([]);
+
+  let inspectedSeq = $state<number | null>(null);
+  let inspectedItems = $state<RelayItem[]>([]);
+  let inspectPage = $state(0);
+  const INSPECT_PAGE_SIZE = 24;
+
+  let previewItem = $state<RelayItem | null>(null);
+  let previewDetail = $state<AssetDetail | null>(null);
+
+  const memberColors = ['var(--mauve)', 'var(--teal)', 'var(--peach)', 'var(--sky)', 'var(--pink)'];
+
+  const userParam = $derived(currentUserSlug ? `user=${encodeURIComponent(currentUserSlug)}` : '');
+  const activeBatches = $derived(status?.active_batches ?? []);
+
+  const allActiveItems = $derived.by(() => {
+    const out: RelayItem[] = [];
+    for (const b of activeBatches) {
+      for (const it of b.items ?? []) {
+        if (it.state === 'QUEUED' || it.state === 'PULLED' || it.state === 'FREED_ON_PIXEL') {
+          out.push(it);
+        }
+      }
+    }
+    return out;
+  });
+
+  const viewItems = $derived.by(() => {
+    if (selectedActiveSeq === 0) return allActiveItems;
+    const found = activeBatches.find((b) => b.batch_seq === selectedActiveSeq);
+    if (!found) return allActiveItems;
+    return (found.items ?? []).filter(
+      (i) => i.state === 'QUEUED' || i.state === 'PULLED' || i.state === 'FREED_ON_PIXEL'
+    );
+  });
+
+  const allQueuedCount = $derived(allActiveItems.filter((i) => i.state === 'QUEUED').length);
+  const allPulledCount = $derived(allActiveItems.filter((i) => i.state === 'PULLED').length);
+  const allFreedCount = $derived(allActiveItems.filter((i) => i.state === 'FREED_ON_PIXEL').length);
+  const allActiveImages = $derived(allActiveItems.filter((i) => i.type !== 'VIDEO').length);
+  const allActiveVideos = $derived(allActiveItems.filter((i) => i.type === 'VIDEO').length);
+  const allActiveLive = $derived(allActiveItems.filter((i) => i.is_live).length);
+  const allActiveBytes = $derived(allActiveItems.reduce((a, i) => a + i.size, 0));
+  const residentBytes = $derived(
+    allActiveItems.filter((i) => i.state === 'QUEUED' || i.state === 'PULLED').reduce((a, i) => a + i.size, 0)
+  );
+
+  const viewFreedCount = $derived(viewItems.filter((i) => i.state === 'FREED_ON_PIXEL').length);
+  const viewPulledCount = $derived(viewItems.filter((i) => i.state === 'PULLED').length);
+  const viewBytesTotal = $derived(viewItems.reduce((a, i) => a + i.size, 0));
+  const viewFreedBytes = $derived(
+    viewItems.filter((i) => i.state === 'FREED_ON_PIXEL').reduce((a, i) => a + i.size, 0)
+  );
+  const viewPulledBytes = $derived(
+    viewItems.filter((i) => i.state === 'PULLED').reduce((a, i) => a + i.size, 0)
+  );
+
+  const canLockNext = $derived.by(() => {
+    if (!status) return false;
+    if (status.pending_count === 0) return false;
+    if (allQueuedCount > 0) return false;
+    const capBytes = (status.resident_cap_gb || 85) * 1024 * 1024 * 1024;
+    return capBytes - residentBytes >= 256 * 1024 * 1024;
+  });
+
+  const filteredBatchItems = $derived.by(() => {
+    return viewItems.filter((i) => {
+      if (batchFilter === 'ALL') return true;
+      if (batchFilter === 'VIDEO') return i.type === 'VIDEO';
+      if (batchFilter === 'LIVE') return i.is_live;
+      return i.state === batchFilter;
+    });
+  });
+  const totalPages = $derived(Math.max(1, Math.ceil(filteredBatchItems.length / PAGE_SIZE)));
+  const pagedItems = $derived(filteredBatchItems.slice(batchPage * PAGE_SIZE, (batchPage + 1) * PAGE_SIZE));
+
+  // 审计分页
+  const histBatches = $derived(status?.batches ?? []);
+  const histTotalPages = $derived(Math.max(1, Math.ceil(histBatches.length / HIST_PAGE_SIZE)));
+  const pagedHistBatches = $derived(
+    histBatches.slice(batchHistPage * HIST_PAGE_SIZE, (batchHistPage + 1) * HIST_PAGE_SIZE)
+  );
+  const inspectTotalPages = $derived(Math.max(1, Math.ceil(inspectedItems.length / INSPECT_PAGE_SIZE)));
+  const pagedInspectedItems = $derived(
+    inspectedItems.slice(inspectPage * INSPECT_PAGE_SIZE, (inspectPage + 1) * INSPECT_PAGE_SIZE)
+  );
+
+  // 同心双环：外环按数量，内环按体积
+  const coverageStats = $derived.by(() => {
+    const s = status?.synced_count ?? 0;
+    const q = status?.queued_count ?? 0;
+    const p = status?.pending_count ?? 0;
+    const k = status?.skipped_count ?? 0;
+    const managedCount = Math.max(1, s + q + p);
+    const total = Math.max(1, s + q + p + k);
+
+    const sb = status?.synced_bytes ?? 0;
+    const qb = status?.queued_bytes ?? 0;
+    const pb = status?.pending_bytes ?? 0;
+    const totalBytes = Math.max(1, sb + qb + pb);
+    const bytesPctNum = (sb / totalBytes) * 100;
+
+    const pS = (s / total) * 100;
+    const pQ = (q / total) * 100;
+    const pP = (p / total) * 100;
+    const pK = (k / total) * 100;
+    return {
+      syncedCount: s,
+      managedCount: s + q + p,
+      syncedBytes: sb,
+      totalBytes: sb + qb + pb,
+      countPct: ((s / managedCount) * 100).toFixed(1),
+      bytesPctNum,
+      bytesPct: bytesPctNum.toFixed(1),
+      segs: [
+        { len: pS, off: 25, color: 'var(--green)' },
+        { len: pQ, off: 25 - pS, color: 'var(--peach)' },
+        { len: pP, off: 25 - pS - pQ, color: 'var(--sky)' },
+        { len: pK, off: 25 - pS - pQ - pP, color: 'var(--pink)' }
+      ]
+    };
+  });
+
+  const yearlyStats = $derived.by(() => {
+    const list = status?.yearly ?? [];
+    const maxRaw = Math.max(1, ...list.map((y) => y.synced + y.queued + y.pending));
+    const maxLog = Math.max(1, Math.log10(maxRaw + 1));
+    const compactLabel = list.length > 16;
+
+    const bars = list.map((y) => {
+      const tot = y.synced + y.queued + y.pending;
+      let totalHeightPct = (tot / maxRaw) * 100;
+      if (yearLogScale && tot > 0) {
+        totalHeightPct = (Math.log10(tot + 1) / maxLog) * 100;
+      }
+      const safeTot = Math.max(1, tot);
+      return {
+        raw: y,
+        label: compactLabel ? `'${String(y.year).slice(-2)}` : String(y.year),
+        hSync: (y.synced / safeTot) * totalHeightPct,
+        hQueue: (y.queued / safeTot) * totalHeightPct,
+        hPend: (y.pending / safeTot) * totalHeightPct
+      };
+    });
+    return { maxRaw, bars };
+  });
+
+  const recentBatchBars = $derived.by(() => {
+    const list = [...(status?.batches ?? [])].slice(0, 14).reverse();
+    const maxBytes = Math.max(1, ...list.map((b) => b.total_bytes));
+    return { list, maxBytes };
+  });
+
+  const speedChart = $derived.by(() => {
+    const arr = live.series ?? [];
+    const realPeak = arr.length > 0 ? Math.max(...arr.map((p) => p.mbps)) : 0;
+    const scaleMax = Math.max(0.1, realPeak);
+    const w = 360;
+    const h = 84;
+    const step = arr.length > 1 ? w / (arr.length - 1) : w;
+    const coords = arr.map((pt, idx) => ({
+      x: idx * step,
+      y: h - (pt.mbps / scaleMax) * (h - 12) - 6,
+      pt
+    }));
+    const line = coords.map((c) => `${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(' ');
+    const area = coords.length > 0 ? `0,${h} ${line} ${w},${h}` : '';
+    const hovered = hoverSpeedIdx !== null && coords[hoverSpeedIdx] ? coords[hoverSpeedIdx] : null;
+    return { coords, line, area, hovered };
+  });
+
+  const policyDirty = $derived.by(() => {
+    if (!status) return false;
+    return (
+      status.limit_mode !== limitMode ||
+      status.max_batch_gb !== limitGB ||
+      status.max_batch_count !== limitCount ||
+      status.live_photo_mode !== livePhotoMode ||
+      status.include_locked !== includeLocked
+    );
+  });
+
+  const davEndpoint = $derived(
+    typeof window !== 'undefined' && status ? `${window.location.origin}${status.webdav_prefix}` : ''
+  );
+
+  const currentStep = $derived.by(() => {
+    if (!status) return 1;
+    if (allActiveItems.length === 0) return status.pending_count === 0 ? 4 : 1;
+    if (allFreedCount > 0) return 3;
+    return 2;
+  });
+
+  const apDirty = $derived.by(() => {
+    const saved = status?.autopilot;
+    if (!saved) return false;
+    return (
+      saved.enabled !== apDraft.enabled ||
+      saved.interval_minutes !== apDraft.interval_minutes ||
+      saved.window_start_hour !== apDraft.window_start_hour ||
+      saved.window_end_hour !== apDraft.window_end_hour ||
+      saved.auto_commit_freed !== apDraft.auto_commit_freed ||
+      saved.auto_next_batch !== apDraft.auto_next_batch
+    );
+  });
+
+  const apStatus = $derived.by(() => {
+    const ap = status?.autopilot;
+    if (!ap || !ap.enabled) return { tone: 'paused', label: 'PAUSED · 已停用' };
+    const h = new Date().getHours();
+    const s = ap.window_start_hour;
+    const e = ap.window_end_hour;
+    const inWin = s === e ? true : s < e ? h >= s && h < e : h >= s || h < e;
+    if (!inWin) {
+      return {
+        tone: 'standby',
+        label: `STANDBY · 等待窗口 (${String(s).padStart(2, '0')}:00-${String(e).padStart(2, '0')}:00)`
+      };
+    }
+    if (ap.last_run_at) {
+      const elapsedMin = (Date.now() - new Date(ap.last_run_at).getTime()) / 60000;
+      const remainMin = Math.max(0, Math.ceil(ap.interval_minutes - elapsedMin));
+      if (remainMin > 0) return { tone: 'armed', label: `ARMED · 约 ${remainMin}m 后巡航` };
+    }
+    return { tone: 'armed', label: 'ARMED · 窗口激活待命' };
+  });
+
+  function withUser(path: string): string {
+    if (!userParam) return path;
+    return path.includes('?') ? `${path}&${userParam}` : `${path}?${userParam}`;
+  }
+
+  function setTheme(m: ThemeMode) {
+    theme = m;
+    if (typeof localStorage !== 'undefined') localStorage.setItem('relay_theme', m);
+  }
+
+  function togglePreview() {
+    previewExpanded = !previewExpanded;
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem('relay_preview_open', previewExpanded ? '1' : '0');
+    }
+  }
+
+  function toggleSelectMode() {
+    selectMode = !selectMode;
+    if (!selectMode) selectedIDs = [];
+  }
+
+  function toggleItemSelect(id: string) {
+    if (selectedSet.has(id)) {
+      selectedIDs = selectedIDs.filter((x) => x !== id);
+    } else {
+      selectedIDs = [...selectedIDs, id];
+    }
+  }
+
+  function selectAllPage() {
+    const next = new Set(selectedIDs);
+    for (const it of pagedItems) next.add(it.id);
+    selectedIDs = Array.from(next);
+  }
+
+  function selectAllFiltered() {
+    const next = new Set(selectedIDs);
+    for (const it of filteredBatchItems) next.add(it.id);
+    selectedIDs = Array.from(next);
+  }
+
+  function toggleMultiUser() {
+    multiUserMode = !multiUserMode;
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem('relay_multi_mode', multiUserMode ? '1' : '0');
+    }
+    if (multiUserMode && !overview) loadOverview(false);
+  }
+
+  function fmtBytes(bytes: number): string {
+    if (!bytes) return '0 B';
+    const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+    const i = Math.floor(Math.log(bytes) / Math.log(1024));
+    return `${(bytes / 1024 ** i).toFixed(2)} ${units[i]}`;
+  }
+
+  function fmtTime(iso: string): string {
+    if (!iso) return '-';
+    return new Date(iso).toLocaleString('zh-CN', { hour12: false });
+  }
+
+  function armConfirm(key: string, action: () => void) {
+    if (confirmKey === key) {
+      confirmKey = null;
+      clearTimeout(confirmTimer);
+      action();
+      return;
+    }
+    confirmKey = key;
+    clearTimeout(confirmTimer);
+    confirmTimer = window.setTimeout(() => {
+      confirmKey = null;
+    }, 3500);
+  }
+
+  async function fetchLiveMetrics() {
+    try {
+      const res = await fetch(`/api/metrics/live?window=${liveWindow}&minutes=${customMinutes}`);
+      if (res.ok) live = await res.json();
+    } catch {
+      // ignore
+    }
+  }
+
+  async function switchLiveWindow(w: LiveWindow) {
+    liveWindow = w;
+    hoverSpeedIdx = null;
+    await fetchLiveMetrics();
+  }
+
+  async function initApp() {
+    try {
+      const res = await fetch('/api/users');
+      const data = await res.json();
+      users = data.users ?? [];
+      if (users.length > 0 && !currentUserSlug) {
+        currentUserSlug = users[0].slug;
+      }
+      if (users.length > 1 && localStorage.getItem('relay_multi_mode') === null) {
+        multiUserMode = true;
+      }
+    } catch {
+      // ignore
+    }
+    await refreshAll(false);
+  }
+
+  async function loadOverview(force: boolean) {
+    try {
+      const res = await fetch(force ? '/api/overview?refresh=1' : '/api/overview');
+      if (res.ok) overview = await res.json();
+    } catch {
+      // ignore
+    }
+  }
+
+  async function switchUser(slug: string) {
+    currentUserSlug = slug;
+    selectedActiveSeq = 0;
+    selectedIDs = [];
+    inspectedSeq = null;
+    traceResults = [];
+    batchPage = 0;
+    batchHistPage = 0;
+    await refresh(false);
+  }
+
+  async function refresh(force = false) {
+    errorMsg = '';
+    try {
+      const base = force
+        ? `/api/status?refresh=1&window=${liveWindow}&minutes=${customMinutes}`
+        : `/api/status?window=${liveWindow}&minutes=${customMinutes}`;
+      const res = await fetch(withUser(base));
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || '加载失败');
+      status = data;
+      live = data.live ?? live;
+      apDraft = { ...data.autopilot };
+      limitMode = data.limit_mode || 'size';
+      limitGB = data.max_batch_gb;
+      limitCount = data.max_batch_count;
+      livePhotoMode = data.live_photo_mode || 'still_only';
+      includeLocked = !!data.include_locked;
+
+      if (selectedActiveSeq > 0 && !(data.active_batches ?? []).some((b: BatchLease) => b.batch_seq === selectedActiveSeq)) {
+        selectedActiveSeq = 0;
+      }
+      if (batchPage >= Math.ceil(filteredBatchItems.length / PAGE_SIZE)) batchPage = 0;
+      if (batchHistPage >= Math.ceil((data.batches ?? []).length / HIST_PAGE_SIZE)) batchHistPage = 0;
+    } catch (e) {
+      errorMsg = e instanceof Error ? e.message : String(e);
+    }
+  }
+
+  async function refreshAll(force = false) {
+    await refresh(force);
+    if (multiUserMode) await loadOverview(force);
+  }
+
+  async function act(path: string, successText: string, body?: unknown) {
+    busy = true;
+    errorMsg = '';
+    notice = '';
+    try {
+      const res = await fetch(withUser(path), {
+        method: 'POST',
+        headers: body ? { 'Content-Type': 'application/json' } : undefined,
+        body: body ? JSON.stringify(body) : undefined
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || '操作失败');
+      notice = successText;
+      selectedIDs = [];
+      await refreshAll(true);
+      if (traceResults.length > 0 || traceState !== 'ALL') await runTrace();
+    } catch (e) {
+      errorMsg = e instanceof Error ? e.message : String(e);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function inspectBatch(seq: number) {
+    if (inspectedSeq === seq) {
+      inspectedSeq = null;
+      inspectedItems = [];
+      return;
+    }
+    const res = await fetch(withUser(`/api/batches/${seq}/items`));
+    const data = await res.json();
+    if (res.ok) {
+      inspectedSeq = seq;
+      inspectedItems = data.items ?? [];
+      inspectPage = 0;
+    }
+  }
+
+  async function runTrace() {
+    const res = await fetch(
+      withUser(`/api/trace?q=${encodeURIComponent(traceQuery)}&state=${encodeURIComponent(traceState)}`)
+    );
+    const data = await res.json();
+    if (res.ok) traceResults = data.items ?? [];
+  }
+
+  async function openPreview(item: RelayItem) {
+    previewItem = item;
+    previewDetail = null;
+    try {
+      const res = await fetch(withUser(`/api/assets/${item.id}/detail`));
+      if (res.ok) previewDetail = await res.json();
+    } catch {
+      // ignore
+    }
+  }
+
+  async function copyDAV() {
+    if (!davEndpoint) return;
+    await navigator.clipboard.writeText(davEndpoint);
+    notice = `已复制 WebDAV 地址: ${davEndpoint}`;
+  }
+
+  $effect(() => {
+    initApp();
+    const timer = window.setInterval(() => {
+      if (!document.hidden) fetchLiveMetrics();
+    }, 2500);
+    return () => clearInterval(timer);
+  });
+</script>
+
+<div class="root" data-theme={theme}>
+  <div class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="led" class:active={live.active_streams > 0 || currentStep === 2 || currentStep === 3}></span>
+        <span class="title">IMMICH-RELAY</span>
+        <span class="tag">{multiUserMode ? 'FAMILY' : (status?.user_name ?? '...')}</span>
+        {#if live.active_streams > 0}
+          <span class="live-badge mono">LIVE {live.current_mbps.toFixed(1)} MB/s</span>
+        {/if}
+      </div>
+
+      <div class="top-actions">
+        {#if status}
+          <button
+            class="btn-ghost mono"
+            class:mode-on={status.webdav_enabled}
+            disabled={busy}
+            onclick={() => act('/api/settings/webdav', status!.webdav_enabled ? 'WebDAV 通道已暂停' : 'WebDAV 通道已开启', { enabled: !status!.webdav_enabled })}
+          >
+            DAV:{status.webdav_enabled ? 'ON' : 'PAUSED'}
+          </button>
+          <button
+            class="btn-ghost mono"
+            class:mode-on={status.metrics_enabled}
+            disabled={busy}
+            onclick={() => act('/api/settings/metrics', status!.metrics_enabled ? '已关闭 /metrics 暴露' : '已开启 Prometheus /metrics', { enabled: !status!.metrics_enabled })}
+          >
+            Metrics:{status.metrics_enabled ? 'ON' : 'OFF'}
+          </button>
+        {/if}
+        <button class="btn-ghost" class:mode-on={multiUserMode} onclick={toggleMultiUser}>
+          {multiUserMode ? '多用户总览' : '单用户模式'}
+        </button>
+        <div class="theme-group">
+          <button class:active={theme === 'auto'} onclick={() => setTheme('auto')}>AUTO</button>
+          <button class:active={theme === 'dark'} onclick={() => setTheme('dark')}>MACCHIATO</button>
+          <button class:active={theme === 'light'} onclick={() => setTheme('light')}>LATTE</button>
+        </div>
+        {#if davEndpoint}
+          <button class="btn-ghost mono" onclick={copyDAV}>复制DAV</button>
+        {/if}
+        <button class="btn-ghost" onclick={() => refreshAll(true)} disabled={busy}>刷新</button>
+      </div>
+    </header>
+
+    {#if errorMsg}<div class="banner err">ERR: {errorMsg}</div>{/if}
+    {#if notice}<div class="banner ok">{notice}</div>{/if}
+
+    {#if multiUserMode && overview}
+      <section class="panel overview-panel">
+        <div class="panel-header">
+          <span class="panel-title">FAMILY OVERVIEW (全局中继总面板)</span>
+          <span class="muted mono">
+            全家已上云 {overview.synced_count.toLocaleString()} ({fmtBytes(overview.synced_bytes)}) ·
+            待传 {overview.pending_count.toLocaleString()} ({fmtBytes(overview.pending_bytes)})
+          </span>
+        </div>
+
+        <div class="member-grid">
+          {#each overview.members as m, idx (m.user_slug)}
+            {@const mTotal = Math.max(1, m.synced_count + m.queued_count + m.pending_count)}
+            {@const mPct = ((m.synced_count / mTotal) * 100).toFixed(1)}
+            <button
+              class="member-card"
+              class:member-active={currentUserSlug === m.user_slug}
+              style={`--m-color: ${memberColors[idx % memberColors.length]}`}
+              onclick={() => switchUser(m.user_slug)}
+            >
+              <div class="member-top">
+                <span class="member-name">{m.user_name}</span>
+                <span class="mono" style="color:var(--m-color);font-weight:800;">{mPct}%</span>
+              </div>
+              <div class="member-bar">
+                <div class="member-fill" style={`width:${mPct}%;background:var(--m-color)`}></div>
+              </div>
+              <div class="member-sub mono">
+                已传 {m.synced_count} ({fmtBytes(m.synced_bytes)}) · 待传 {m.pending_count} ({fmtBytes(m.pending_bytes)})
+              </div>
+            </button>
+          {/each}
+        </div>
+      </section>
+    {/if}
+
+    {#if status}
+      {#if users.length > 1 || multiUserMode}
+        <div class="user-strip">
+          <span class="muted">当前管理用户：</span>
+          <div class="user-tabs">
+            {#each users as u (u.slug)}
+              <button class:active={currentUserSlug === u.slug} onclick={() => switchUser(u.slug)}>
+                {u.display_name || u.slug}
+              </button>
+            {/each}
+          </div>
+        </div>
+      {/if}
+
+      <!-- 1. 四维全对齐 KPI 卡片（重做双环同心 COVERAGE） -->
+      <section class="kpi-grid">
+        <div class="panel kpi">
+          <div class="kpi-top">
+            <span class="kpi-label">COVERAGE (同心双环)</span>
+            <span class="kpi-pill mono">{fmtBytes(coverageStats.totalBytes)}</span>
+          </div>
+          <div class="donut-row">
+            <svg viewBox="0 0 42 42" class="donut-svg">
+              <!-- 外环：按数量分布 -->
+              <circle cx="21" cy="21" r="16.5" pathLength="100" fill="transparent" stroke="var(--well)" stroke-width="3.8" />
+              {#each coverageStats.segs as seg}
+                {#if seg.len > 0}
+                  <circle
+                    cx="21"
+                    cy="21"
+                    r="16.5"
+                    pathLength="100"
+                    fill="transparent"
+                    stroke={seg.color}
+                    stroke-width="3.8"
+                    stroke-dasharray={`${seg.len} ${100 - seg.len}`}
+                    stroke-dashoffset={seg.off}
+                  />
+                {/if}
+              {/each}
+              <!-- 内环：按体积已上云 -->
+              <circle cx="21" cy="21" r="11" pathLength="100" fill="transparent" stroke="var(--well)" stroke-width="3.2" />
+              <circle
+                cx="21"
+                cy="21"
+                r="11"
+                pathLength="100"
+                fill="transparent"
+                stroke="var(--mauve)"
+                stroke-width="3.2"
+                stroke-dasharray={`${coverageStats.bytesPctNum} ${100 - coverageStats.bytesPctNum}`}
+                stroke-dashoffset="25"
+              />
+            </svg>
+            <div class="dual-metrics mono">
+              <div class="dual-line">
+                <span class="dot green-bg"></span>
+                <span class="muted">数量</span>
+                <strong class="green">{coverageStats.countPct}%</strong>
+                <span class="muted">({coverageStats.syncedCount.toLocaleString()}/{coverageStats.managedCount.toLocaleString()})</span>
+              </div>
+              <div class="dual-line">
+                <span class="dot mauve-bg"></span>
+                <span class="muted">体积</span>
+                <strong class="mauve">{coverageStats.bytesPct}%</strong>
+                <span class="muted">({fmtBytes(coverageStats.syncedBytes)})</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel kpi">
+          <div class="kpi-top">
+            <span class="kpi-label">SYNCED (GOOGLE)</span>
+            <span class="kpi-pill mono green-pill">{fmtBytes(status.synced_bytes)}</span>
+          </div>
+          <div class="kpi-val green">{status.synced_count.toLocaleString()}</div>
+          <div class="kpi-foot mono">
+            <span>图 {status.media.images_synced.toLocaleString()} · 视 {status.media.videos_synced.toLocaleString()}</span>
+            {#if status.synced_live_count > 0}<span class="micro-pill live-pill">iOS实况 {status.synced_live_count}</span>{/if}
+          </div>
+        </div>
+
+        <div class="panel kpi">
+          <div class="kpi-top">
+            <span class="kpi-label">ACTIVE QUEUE ({activeBatches.length} 批)</span>
+            <span class="kpi-pill mono peach-pill">{fmtBytes(allActiveBytes)}</span>
+          </div>
+          <div class="kpi-val peach">{allActiveItems.length.toLocaleString()}</div>
+          <div class="kpi-foot mono">
+            <span>图 {allActiveImages} · 视 {allActiveVideos}</span>
+            {#if allActiveLive > 0}<span class="micro-pill live-pill">iOS实况 {allActiveLive}</span>{/if}
+            {#if allActiveItems.length > 0}<span class="muted">拉{allPulledCount}/释{allFreedCount}</span>{/if}
+          </div>
+        </div>
+
+        <div class="panel kpi">
+          <div class="kpi-top">
+            <span class="kpi-label">PENDING BACKLOG</span>
+            <span class="kpi-pill mono sky-pill">{fmtBytes(status.pending_bytes)}</span>
+          </div>
+          <div class="kpi-val sky">{status.pending_count.toLocaleString()}</div>
+          <div class="kpi-foot mono">
+            <span>图 {status.media.images_pending.toLocaleString()} · 视 {status.media.videos_pending.toLocaleString()}</span>
+            {#if status.live_pending_count > 0}<span class="micro-pill live-pill">iOS实况 {status.live_pending_count}</span>{/if}
+            {#if status.locked_pending_count > 0}<span class="micro-pill lock-pill">锁定 {status.locked_pending_count}</span>{/if}
+            {#if status.skipped_count > 0}<span class="micro-pill skip-pill">跳过 {status.skipped_count}</span>{/if}
+          </div>
+        </div>
+      </section>
+
+      <!-- 2. 三栏全彩实用图表 -->
+      <section class="charts-row">
+        <div class="panel chart-panel">
+          <div class="panel-header fixed-head">
+            <span class="panel-title">WEBDAV TRANSFER RATE</span>
+            <div class="speed-ctrl">
+              <span class="hover-readout mono teal">
+                {#if speedChart.hovered}
+                  [{speedChart.hovered.pt.label}] {speedChart.hovered.pt.mbps.toFixed(2)} MB/s · {fmtBytes(speedChart.hovered.pt.bytes)}
+                {:else}
+                  当前 {live.current_mbps.toFixed(1)} · 峰值 {live.peak_mbps.toFixed(1)} MB/s · 窗口 {fmtBytes(live.window_total_bytes)}
+                {/if}
+              </span>
+            </div>
+          </div>
+
+          <div class="win-bar">
+            <div class="win-tabs">
+              {#each [['60s', '60s'], ['15m', '15m'], ['1h', '1h'], ['6h', '6h'], ['24h', '24h'], ['7d', '7d'], ['custom', '自定义']] as [w, lbl]}
+                <button class:active={liveWindow === w} onclick={() => switchLiveWindow(w as LiveWindow)}>{lbl}</button>
+              {/each}
+            </div>
+            {#if liveWindow === 'custom'}
+              <div class="custom-win mono">
+                <input type="number" min="5" max="10080" bind:value={customMinutes} />
+                <span>分</span>
+                <button class="btn-mini" onclick={fetchLiveMetrics}>应用</button>
+              </div>
+            {/if}
+          </div>
+
+          <div class="line-box">
+            <svg viewBox="0 0 360 88" preserveAspectRatio="none" class="line-svg">
+              <defs>
+                <linearGradient id="speedGrad" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="0%" stop-color="var(--teal)" stop-opacity="0.38" />
+                  <stop offset="100%" stop-color="var(--teal)" stop-opacity="0.02" />
+                </linearGradient>
+              </defs>
+              <line x1="0" y1="22" x2="360" y2="22" stroke="var(--border)" stroke-dasharray="3 3" stroke-width="0.7" />
+              <line x1="0" y1="44" x2="360" y2="44" stroke="var(--border)" stroke-dasharray="3 3" stroke-width="0.7" />
+              <line x1="0" y1="66" x2="360" y2="66" stroke="var(--border)" stroke-dasharray="3 3" stroke-width="0.7" />
+              {#if speedChart.area}
+                <polygon points={speedChart.area} fill="url(#speedGrad)" />
+                <polyline points={speedChart.line} fill="none" stroke="var(--teal)" stroke-width="2" />
+              {/if}
+              {#if speedChart.hovered}
+                <line x1={speedChart.hovered.x} y1="0" x2={speedChart.hovered.x} y2="88" stroke="var(--mauve)" stroke-dasharray="2 2" stroke-width="1" />
+                <circle cx={speedChart.hovered.x} cy={speedChart.hovered.y} r="3.2" fill="var(--teal)" stroke="var(--panel)" stroke-width="1.5" />
+              {/if}
+            </svg>
+            <div class="day-hits" role="presentation" onmouseleave={() => (hoverSpeedIdx = null)}>
+              {#each speedChart.coords as _, idx (idx)}
+                <div class="hit-slice" role="presentation" onmouseenter={() => (hoverSpeedIdx = idx)}></div>
+              {/each}
+            </div>
+          </div>
+        </div>
+
+        <div class="panel chart-panel">
+          <div class="panel-header fixed-head">
+            <span class="panel-title">VOLUME & BATCH HISTORY (体量 & 批次记录)</span>
+            <span class="hover-readout mono">
+              {#if hoverBatch}
+                [#{hoverBatch.batch_seq}] {hoverBatch.synced_count}/{hoverBatch.total_count} 项 · {fmtBytes(hoverBatch.total_bytes)}
+              {:else}
+                已传 {coverageStats.bytesPct}% ({fmtBytes(status.synced_bytes)})
+              {/if}
+            </span>
+          </div>
+
+          <div class="vol-split-wrap">
+            <div class="vol-split-bar" title="全库总字节分布: 绿=已上云 / 橙=队列 / 蓝=待传">
+              <div class="green-bg" style={`width:${(status.synced_bytes / Math.max(1, coverageStats.totalBytes)) * 100}%`}></div>
+              <div class="peach-bg" style={`width:${(status.queued_bytes / Math.max(1, coverageStats.totalBytes)) * 100}%`}></div>
+              <div class="sky-bg" style={`width:${(status.pending_bytes / Math.max(1, coverageStats.totalBytes)) * 100}%`}></div>
+            </div>
+            <div class="vol-labels mono">
+              <span class="green">已上云 {fmtBytes(status.synced_bytes)}</span>
+              {#if status.queued_bytes > 0}<span class="peach">队列 {fmtBytes(status.queued_bytes)}</span>{/if}
+              <span class="sky">待传 {fmtBytes(status.pending_bytes)}</span>
+            </div>
+          </div>
+
+          <div class="batch-bars">
+            {#if recentBatchBars.list.length === 0}
+              <div class="muted" style="margin:auto;">暂无已创建批次</div>
+            {:else}
+              {#each recentBatchBars.list as b (b.batch_seq)}
+                {@const hPct = Math.max(8, (b.total_bytes / recentBatchBars.maxBytes) * 100)}
+                <div
+                  class="b-slot"
+                  role="img"
+                  aria-label={`Batch ${b.batch_seq}`}
+                  onmouseenter={() => (hoverBatch = b)}
+                  onmouseleave={() => (hoverBatch = null)}
+                >
+                  <div class="b-well">
+                    <div
+                      class="b-fill"
+                      class:green-bg={b.status === 'COMMITTED'}
+                      class:peach-bg={b.status === 'ACTIVE'}
+                      class:pink-bg={b.status === 'REVERTED' || b.status === 'ROLLED_BACK'}
+                      style={`height:${hPct}%`}
+                    ></div>
+                  </div>
+                  <span class="bar-year mono">#{b.batch_seq}</span>
+                </div>
+              {/each}
+            {/if}
+          </div>
+        </div>
+
+        {#if yearlyStats.bars.length > 0}
+          <div class="panel chart-panel chart-wide">
+            <div class="panel-header fixed-head">
+              <div class="ap-title-row">
+                <span class="panel-title">YEARLY COVERAGE (峰值 {yearlyStats.maxRaw.toLocaleString()})</span>
+                <div class="win-tabs">
+                  <button class:active={!yearLogScale} onclick={() => (yearLogScale = false)}>线性</button>
+                  <button class:active={yearLogScale} onclick={() => (yearLogScale = true)}>对数 Log</button>
+                </div>
+              </div>
+              <span class="hover-readout mono">
+                {#if hoverYear}
+                  [{hoverYear.year}] 已上云 {hoverYear.synced} · 队列 {hoverYear.queued} · 待传 {hoverYear.pending}
+                {:else}
+                  <i class="dot green-bg"></i>已上云 <i class="dot peach-bg"></i>队列 <i class="dot sky-bg"></i>待传
+                {/if}
+              </span>
+            </div>
+            <div class="css-bars">
+              <div class="grid-lines"><div></div><div></div><div></div></div>
+              {#each yearlyStats.bars as b (b.raw.year)}
+                <div
+                  class="bar-slot"
+                  role="img"
+                  aria-label={`${b.raw.year}`}
+                  onmouseenter={() => (hoverYear = b.raw)}
+                  onmouseleave={() => (hoverYear = null)}
+                >
+                  <div class="bar-well">
+                    <div class="seg sky-bg" style={`height:${b.hPend}%`}></div>
+                    <div class="seg peach-bg" style={`height:${b.hQueue}%`}></div>
+                    <div class="seg green-bg" style={`height:${b.hSync}%`}></div>
+                  </div>
+                  <span class="bar-year mono">{b.label}</span>
+                </div>
+              {/each}
+            </div>
+          </div>
+        {/if}
+      </section>
+
+      <!-- 3. 多活跃批次控制中心 -->
+      <section class="panel">
+        <div class="panel-header">
+          <div class="stepper">
+            <span class:step-on={currentStep === 1}>1. QUEUED 锁定</span>
+            <span class="sep">/</span>
+            <span class:step-on={currentStep === 2}>2. PULLED 拉取</span>
+            <span class="sep">/</span>
+            <span class:step-on={currentStep === 3}>3. FREED 终端释放</span>
+            <span class="sep">/</span>
+            <span class:step-on={currentStep === 4}>4. SYNCED 归档</span>
+          </div>
+
+          <div class="limit-editor mono">
+            <select bind:value={limitMode} title="批次上限模式">
+              <option value="size">按容量上限</option>
+              <option value="count">按数量上限</option>
+              <option value="both">双限(先到先停)</option>
+            </select>
+            {#if limitMode !== 'count'}
+              <input type="number" min="1" max="200" bind:value={limitGB} /><span>GiB</span>
+            {/if}
+            {#if limitMode !== 'size'}
+              <input type="number" min="10" max="50000" bind:value={limitCount} /><span>项</span>
+            {/if}
+
+            <select bind:value={livePhotoMode} title="仅针对 iPhone 分体式实况 (HEIC+MOV)；Android 单文件动态照片始终原画同步">
+              <option value="skip_live">iOS实况(HEIC+MOV): 跳过留待最后</option>
+              <option value="still_only">iOS实况(HEIC+MOV): 仅传高清主图</option>
+              <option value="pair">iOS实况(HEIC+MOV): 成对双传</option>
+            </select>
+
+            <label class="toggle" title="勾选后将包含 Immich 已锁定文件夹(locked)的私密资产">
+              <input type="checkbox" bind:checked={includeLocked} />
+              <span>含锁定箱</span>
+            </label>
+
+            <button
+              class="btn-mini"
+              class:btn-primary={policyDirty}
+              disabled={busy}
+              onclick={() =>
+                act('/api/limits', '拉取筛选策略已保存', {
+                  mode: limitMode,
+                  max_batch_gb: limitGB,
+                  max_batch_count: limitCount,
+                  live_photo_mode: livePhotoMode,
+                  include_locked: includeLocked
+                })}
+            >
+              {policyDirty ? '保存策略 *' : '保存策略'}
+            </button>
+          </div>
+        </div>
+
+        {#if activeBatches.length > 0}
+          <div class="active-batch-strip">
+            <div class="win-tabs">
+              <button class:active={selectedActiveSeq === 0} onclick={() => { selectedActiveSeq = 0; batchPage = 0; }}>
+                全部活跃 ({activeBatches.length}批 / {allActiveItems.length}项)
+              </button>
+              {#each activeBatches as ab (ab.batch_seq)}
+                {@const abItems = (ab.items ?? []).filter((i) => i.state === 'QUEUED' || i.state === 'PULLED' || i.state === 'FREED_ON_PIXEL')}
+                <button class:active={selectedActiveSeq === ab.batch_seq} onclick={() => { selectedActiveSeq = ab.batch_seq; batchPage = 0; }}>
+                  #{ab.batch_seq} ({abItems.length}项)
+                </button>
+              {/each}
+            </div>
+            <span class="muted mono">
+              手机端驻留水位：{fmtBytes(residentBytes)} / {status.resident_cap_gb} GiB
+            </span>
+          </div>
+        {/if}
+
+        <div class="batch-bar">
+          <div>
+            <div class="mono">
+              {#if viewItems.length > 0}
+                {selectedActiveSeq === 0 ? `ALL ACTIVE (${activeBatches.length}批)` : `BATCH #${selectedActiveSeq}`} · {viewItems.length} 项 ({fmtBytes(viewBytesTotal)}) · 已拉取 {viewPulledCount} · 已释放 {viewFreedCount}
+              {:else}
+                IDLE · 当前无活跃队列
+              {/if}
+            </div>
+            <div class="muted mono" style="font-size:11px;margin-top:3px;">
+              生效策略:
+              {#if status.limit_mode === 'size'}按容量 {status.max_batch_gb} GiB
+              {:else if status.limit_mode === 'count'}按数量 {status.max_batch_count} 项
+              {:else}双限 {status.max_batch_gb} GiB/{status.max_batch_count} 项{/if}
+              · iOS实况={status.live_photo_mode === 'skip_live' ? '跳过' : status.live_photo_mode === 'still_only' ? '仅主图' : '双传'}
+              · 锁定箱={status.include_locked ? '包含' : '跳过'}
+            </div>
+          </div>
+
+          <div class="actions">
+            <button
+              class="btn-primary"
+              disabled={busy || !canLockNext || policyDirty}
+              title={policyDirty ? '策略已修改，请先点击右上角「保存策略」' : allQueuedCount > 0 ? '请先在 Pixel 拉取完当前 QUEUED 项' : '锁定下一批增量资产加入 WebDAV 队列'}
+              onclick={() => act('/api/batch/next', '已锁定新批次加入 WebDAV 队列，请在 Pixel XL 运行 RoundSync 拉取')}
+            >
+              {#if policyDirty}
+                请先保存策略
+              {:else if allQueuedCount > 0}
+                等待拉取 ({allQueuedCount} 项)
+              {:else}
+                锁定下一批 ({status.limit_mode === 'count' ? `${status.max_batch_count} 项` : `${status.max_batch_gb} GB`})
+              {/if}
+            </button>
+
+            {#if selectedIDs.length > 0}
+              <button
+                class="btn-primary"
+                class:armed={confirmKey === 'commit-selected'}
+                disabled={busy}
+                onclick={() =>
+                  armConfirm('commit-selected', () =>
+                    act('/api/batch/commit', `已部分提交选中的 ${selectedIDs.length} 项为 gphotos-synced`, {
+                      asset_ids: selectedIDs
+                    })
+                  )}
+              >
+                {confirmKey === 'commit-selected' ? `确认提交选中的 ${selectedIDs.length} 项?` : `提交选中 (${selectedIDs.length})`}
+              </button>
+              <button
+                class="btn-danger"
+                class:armed={confirmKey === 'skip-selected'}
+                disabled={busy}
+                onclick={() =>
+                  armConfirm('skip-selected', () =>
+                    act('/api/batch/skip', `已永久跳过选中的 ${selectedIDs.length} 项`, {
+                      asset_ids: selectedIDs
+                    })
+                  )}
+              >
+                {confirmKey === 'skip-selected' ? `确认永久跳过 ${selectedIDs.length} 项?` : `跳过选中 (${selectedIDs.length})`}
+              </button>
+            {/if}
+
+            {#if selectedActiveSeq === 0}
+              <button
+                class={allFreedCount > 0 ? 'btn-primary' : 'btn-ghost'}
+                class:armed={confirmKey === 'commit-freed-all'}
+                disabled={busy || allFreedCount === 0}
+                title="仅提交 Google Photos 释放空间后通过 RoundSync 回传确认的资产"
+                onclick={() =>
+                  armConfirm('commit-freed-all', () =>
+                    act('/api/batch/commit?mode=freed', `已提交全部活跃批次中 ${allFreedCount} 个已释放资产`)
+                  )}
+              >
+                {confirmKey === 'commit-freed-all' ? '确认提交全部已释放?' : `提交已释放 (${allFreedCount})`}
+              </button>
+            {:else}
+              <button
+                class={viewFreedCount > 0 ? 'btn-primary' : 'btn-ghost'}
+                class:armed={confirmKey === `commit-freed-${selectedActiveSeq}`}
+                disabled={busy || viewFreedCount === 0}
+                onclick={() =>
+                  armConfirm(`commit-freed-${selectedActiveSeq}`, () =>
+                    act(`/api/batch/commit?mode=freed&seq=${selectedActiveSeq}`, `已提交 #${selectedActiveSeq} 中 ${viewFreedCount} 个已释放资产`)
+                  )}
+              >
+                {confirmKey === `commit-freed-${selectedActiveSeq}` ? '确认提交本批已释放?' : `提交本批已释放 (${viewFreedCount})`}
+              </button>
+            {/if}
+
+            {#if selectedActiveSeq > 0 && viewItems.length > 0}
+              <button
+                class="btn-ghost"
+                class:armed={confirmKey === `commit-force-${selectedActiveSeq}`}
+                disabled={busy}
+                onclick={() =>
+                  armConfirm(`commit-force-${selectedActiveSeq}`, () =>
+                    act(`/api/batch/commit?seq=${selectedActiveSeq}`, `已强制提交 Batch #${selectedActiveSeq}`)
+                  )}
+              >
+                {confirmKey === `commit-force-${selectedActiveSeq}` ? '确认强制 Commit 本批?' : `强制 Commit #${selectedActiveSeq}`}
+              </button>
+              <button
+                class="btn-danger"
+                class:armed={confirmKey === `rollback-${selectedActiveSeq}`}
+                disabled={busy}
+                onclick={() =>
+                  armConfirm(`rollback-${selectedActiveSeq}`, () =>
+                    act(`/api/batch/rollback?seq=${selectedActiveSeq}`, `已回滚 Batch #${selectedActiveSeq}`)
+                  )}
+              >
+                {confirmKey === `rollback-${selectedActiveSeq}` ? '确认回滚本批?' : `回滚 #${selectedActiveSeq}`}
+              </button>
+            {/if}
+          </div>
+        </div>
+
+        {#if viewItems.length > 0 && viewBytesTotal > 0}
+          <div class="vol-progress" title="按体积比例: 绿=已释放 / 橙=已拉取 / 蓝=待拉取">
+            <div class="green-bg" style={`width:${(viewFreedBytes / viewBytesTotal) * 100}%`}></div>
+            <div class="peach-bg" style={`width:${(viewPulledBytes / viewBytesTotal) * 100}%`}></div>
+          </div>
+
+          <div class="filter-bar">
+            <div class="tabs">
+              <button class="btn-ghost" onclick={togglePreview}>
+                {previewExpanded ? '▾ 收起预览' : `▸ 展开预览 (${viewItems.length})`}
+              </button>
+              {#if previewExpanded}
+                {#each [['ALL', '全部'], ['QUEUED', '待拉取'], ['PULLED', '已拉取'], ['FREED_ON_PIXEL', '已释放'], ['LIVE', 'iOS实况'], ['VIDEO', '仅视频']] as [k, label]}
+                  <button
+                    class:tab-on={batchFilter === k}
+                    onclick={() => {
+                      batchFilter = k as typeof batchFilter;
+                      batchPage = 0;
+                    }}
+                  >
+                    {label}
+                  </button>
+                {/each}
+
+                <button class="btn-ghost" class:mode-on={selectMode} onclick={toggleSelectMode}>
+                  {selectMode ? `☑ 退出多选 (已选 ${selectedIDs.length})` : '☐ 多选部分Commit'}
+                </button>
+                {#if selectMode}
+                  <button class="btn-mini" onclick={selectAllPage}>全选本页</button>
+                  <button class="btn-mini" onclick={selectAllFiltered}>全选筛选({filteredBatchItems.length})</button>
+                  {#if selectedIDs.length > 0}
+                    <button class="btn-mini" onclick={() => (selectedIDs = [])}>清空</button>
+                  {/if}
+                {/if}
+              {/if}
+            </div>
+            {#if previewExpanded}
+              <div class="pager mono">
+                <button disabled={batchPage === 0} onclick={() => batchPage--}>&lt;</button>
+                <span>{batchPage + 1}/{totalPages} ({filteredBatchItems.length})</span>
+                <button disabled={batchPage + 1 >= totalPages} onclick={() => batchPage++}>&gt;</button>
+              </div>
+            {/if}
+          </div>
+
+          {#if previewExpanded}
+            <div class="thumb-grid">
+              {#each pagedItems as item (item.row_id)}
+                <div
+                  class="thumb"
+                  class:pulled={item.state === 'PULLED'}
+                  class:freed={item.state === 'FREED_ON_PIXEL'}
+                  class:selected={selectedSet.has(item.id)}
+                >
+                  <button
+                    class="thumb-open"
+                    onclick={() => (selectMode ? toggleItemSelect(item.id) : openPreview(item))}
+                    title={selectMode ? '点击勾选/取消' : `预览 ${item.original_name} (#${item.batch_seq})`}
+                  >
+                    <img src={withUser(`/api/assets/${item.id}/thumbnail`)} alt={item.original_name} loading="lazy" />
+                  </button>
+                  {#if item.is_live}
+                    <span class="badge-tl live-pill mono">iOS LIVE</span>
+                  {:else if item.visibility === 'locked'}
+                    <span class="badge-tl lock-pill mono">LOCK</span>
+                  {:else if selectedActiveSeq === 0 && activeBatches.length > 1}
+                    <span class="badge-tl seq-pill mono">#{item.batch_seq}</span>
+                  {/if}
+                  {#if selectMode}
+                    <span class="check-box mono">{selectedSet.has(item.id) ? '✓' : ''}</span>
+                  {:else}
+                    <button
+                      class="skip-btn"
+                      disabled={busy}
+                      onclick={() => act(`/api/assets/${item.id}/skip`, `已永久跳过 ${item.original_name}`)}
+                    >
+                      跳过
+                    </button>
+                  {/if}
+                  <div class="thumb-meta mono">
+                    <span>{item.type === 'VIDEO' ? 'VID' : 'IMG'} {fmtBytes(item.size)}</span>
+                    <span class:green={item.state === 'FREED_ON_PIXEL'} class:peach={item.state === 'PULLED'}>
+                      {item.state === 'FREED_ON_PIXEL' ? 'FREED' : item.state === 'PULLED' ? 'PULLED' : 'QUEUE'}
+                    </span>
+                  </div>
+                </div>
+              {/each}
+            </div>
+          {/if}
+        {/if}
+      </section>
+
+      <!-- 4. 可控自动巡航 -->
+      <section class="panel">
+        <div class="panel-header">
+          <div class="ap-title-row">
+            <span class="panel-title">AUTOPILOT CONTROLLER</span>
+            <span class={`status-pill mono pill-${apStatus.tone}`}>
+              <i class="pill-dot"></i>
+              {apStatus.label}
+            </span>
+          </div>
+          <span class="muted mono">
+            {#if status.autopilot.last_run_at}
+              上次: {fmtTime(status.autopilot.last_run_at)} · {status.autopilot.last_result}
+            {:else}
+              尚未运行过自动巡航
+            {/if}
+          </span>
+        </div>
+
+        <div class="ap-grid">
+          <label class="toggle"><input type="checkbox" bind:checked={apDraft.enabled} /><span>启用定时巡航</span></label>
+          <label class="toggle"><input type="checkbox" bind:checked={apDraft.auto_commit_freed} /><span>自动提交 FREED_ON_PIXEL</span></label>
+          <label class="toggle"><input type="checkbox" bind:checked={apDraft.auto_next_batch} /><span>完全空闲时自动锁定下一批</span></label>
+          <label class="num-in"><span>周期(分)</span><input type="number" min="5" bind:value={apDraft.interval_minutes} /></label>
+          <label class="num-in"><span>窗口(时)</span><input type="number" min="0" max="23" bind:value={apDraft.window_start_hour} /><span>-</span><input type="number" min="0" max="23" bind:value={apDraft.window_end_hour} /></label>
+          <div class="actions">
+            <button class="btn-primary" disabled={busy} onclick={() => act('/api/autopilot', '巡航策略已保存', apDraft)}>
+              {apDirty ? '保存策略 *' : '保存策略'}
+            </button>
+            <button class="btn-ghost" disabled={busy} onclick={() => act('/api/autopilot/run', '已触发一次立即巡航')}>
+              立即巡航一次
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <!-- 5. 全链路资产追溯 & 审计 (支持折叠 + 双层翻页) -->
+      <section class="panel">
+        <div class="panel-header">
+          <div class="ap-title-row">
+            <button class="btn-mini" onclick={() => (auditExpanded = !auditExpanded)}>
+              {auditExpanded ? '▾ 收起' : '▸ 展开'}
+            </button>
+            <span class="panel-title">TRACEABILITY & AUDIT LOG ({histBatches.length} 批)</span>
+          </div>
+          {#if auditExpanded}
+            <div class="trace-box">
+              <select bind:value={traceState} onchange={runTrace}>
+                <option value="ALL">全部状态</option>
+                <option value="SYNCED">已同步 (SYNCED)</option>
+                <option value="SKIPPED">已跳过 (SKIPPED)</option>
+                <option value="REVERTED">已撤回 (REVERTED)</option>
+                <option value="FREED_ON_PIXEL">已释放 (FREED)</option>
+                <option value="PULLED">已拉取 (PULLED)</option>
+                <option value="QUEUED">队列中 (QUEUED)</option>
+              </select>
+              <input
+                type="text"
+                placeholder="文件名或 Asset ID..."
+                bind:value={traceQuery}
+                onkeydown={(e: KeyboardEvent) => e.key === 'Enter' && runTrace()}
+              />
+              <button class="btn-ghost" onclick={runTrace}>查询</button>
+              {#if traceResults.length > 0}
+                <button class="btn-mini" onclick={() => (traceResults = [])}>清除</button>
+              {/if}
+            </div>
+          {/if}
+        </div>
+
+        {#if auditExpanded}
+          {#if traceResults.length > 0}
+            <div class="table-wrap" style="margin-bottom:14px;">
+              <table>
+                <thead>
+                  <tr><th>PREVIEW</th><th>BATCH</th><th>FILE / ASSET ID</th><th>STATE</th><th>TIME</th><th style="text-align:right;">ACTION</th></tr>
+                </thead>
+                <tbody class="mono">
+                  {#each traceResults as r (r.row_id)}
+                    <tr>
+                      <td>
+                        <button class="mini-thumb" onclick={() => openPreview(r)}>
+                          <img src={withUser(`/api/assets/${r.id}/thumbnail`)} alt={r.original_name} loading="lazy" />
+                        </button>
+                      </td>
+                      <td>#{r.batch_seq}</td>
+                      <td>
+                        <button class="link-btn" onclick={() => openPreview(r)}>{r.original_name}</button>
+                        {#if r.is_live}<span class="mini-tag live-pill">iOS LIVE</span>{/if}
+                        {#if r.visibility === 'locked'}<span class="mini-tag lock-pill">LOCKED</span>{/if}
+                        <div class="muted" style="font-size:10px;">{r.id}</div>
+                      </td>
+                      <td><span class="state-badge">{r.state}</span></td>
+                      <td>{fmtTime(r.synced_at || r.freed_at || r.pulled_at || r.queued_at)}</td>
+                      <td style="text-align:right;">
+                        <a class="btn-mini link-a" href={`${status.immich_external_url}/photos/${r.id}`} target="_blank" rel="noreferrer">↗ Immich</a>
+                        {#if r.state === 'SKIPPED'}
+                          <button class="btn-mini" disabled={busy} onclick={() => act(`/api/assets/${r.id}/unskip`, `已恢复 ${r.original_name}`)}>恢复同步</button>
+                        {/if}
+                      </td>
+                    </tr>
+                  {/each}
+                </tbody>
+              </table>
+            </div>
+          {/if}
+
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>BATCH</th><th>ACTOR</th><th>CREATED</th><th>PROGRESS</th><th>VOLUME</th><th>STATUS</th><th style="text-align:right;">ACTION</th></tr>
+              </thead>
+              <tbody class="mono">
+                {#if histBatches.length === 0}
+                  <tr><td colspan="7" class="muted" style="text-align:center;padding:16px;">暂无历史批次记录</td></tr>
+                {:else}
+                  {#each pagedHistBatches as b (b.batch_seq)}
+                    <tr>
+                      <td>#{b.batch_seq}</td>
+                      <td>{b.actor}</td>
+                      <td>{fmtTime(b.created_at)}</td>
+                      <td>{b.synced_count}/{b.total_count}</td>
+                      <td>{fmtBytes(b.total_bytes)}</td>
+                      <td><span class:green={b.status === 'COMMITTED'} class:peach={b.status === 'ACTIVE'} class:muted={b.status === 'REVERTED' || b.status === 'ROLLED_BACK'}>{b.status}</span></td>
+                      <td style="text-align:right;">
+                        <button class="btn-mini" onclick={() => inspectBatch(b.batch_seq)}>{inspectedSeq === b.batch_seq ? '收起明细' : '明细'}</button>
+                        {#if b.synced_count > 0 && (b.status === 'COMMITTED' || b.status === 'ACTIVE')}
+                          <button
+                            class="btn-mini"
+                            class:armed={confirmKey === `rev-${b.batch_seq}`}
+                            disabled={busy}
+                            onclick={() => armConfirm(`rev-${b.batch_seq}`, () => act(`/api/batches/${b.batch_seq}/revert`, `已撤回 Batch #${b.batch_seq}`))}
+                          >
+                            {confirmKey === `rev-${b.batch_seq}` ? '确认撤回?' : '撤回标签'}
+                          </button>
+                        {/if}
+                      </td>
+                    </tr>
+                    {#if inspectedSeq === b.batch_seq}
+                      <tr>
+                        <td colspan="7" style="background:var(--well);padding:10px 12px;">
+                          <div class="inspect-head">
+                            <span class="muted">Batch #{b.batch_seq} 明细（共 {inspectedItems.length} 项）</span>
+                            <div class="pager mono">
+                              <button class="btn-mini" disabled={inspectPage === 0} onclick={() => inspectPage--}>&lt;</button>
+                              <span>{inspectPage + 1}/{inspectTotalPages}</span>
+                              <button class="btn-mini" disabled={inspectPage + 1 >= inspectTotalPages} onclick={() => inspectPage++}>&gt;</button>
+                            </div>
+                          </div>
+                          <div class="mini-grid">
+                            {#each pagedInspectedItems as it (it.row_id)}
+                              <button class="mini-row-btn" onclick={() => openPreview(it)}>
+                                <img src={withUser(`/api/assets/${it.id}/thumbnail`)} alt={it.original_name} loading="lazy" />
+                                <div class="mini-row-info">
+                                  <div>{it.original_name} {#if it.is_live}[iOS LIVE]{/if}</div>
+                                  <div class="muted">[{it.state}] · {fmtBytes(it.size)}</div>
+                                </div>
+                              </button>
+                            {/each}
+                          </div>
+                        </td>
+                      </tr>
+                    {/if}
+                  {/each}
+                {/if}
+              </tbody>
+            </table>
+          </div>
+
+          {#if histTotalPages > 1}
+            <div class="pager mono" style="justify-content:flex-end;margin-top:10px;">
+              <button class="btn-mini" disabled={batchHistPage === 0} onclick={() => batchHistPage--}>上一页</button>
+              <span>{batchHistPage + 1} / {histTotalPages}</span>
+              <button class="btn-mini" disabled={batchHistPage + 1 >= histTotalPages} onclick={() => batchHistPage++}>下一页</button>
+            </div>
+          {/if}
+        {/if}
+      </section>
+    {/if}
+  </div>
+
+  {#if previewItem && status}
+    <div class="modal-backdrop" role="presentation" onclick={(e: MouseEvent) => e.target === e.currentTarget && (previewItem = null)}>
+      <div class="modal-card" role="dialog" aria-modal="true">
+        <div class="modal-head">
+          <div class="mono" style="font-weight:700;">
+            {previewItem.original_name}
+            {#if previewItem.is_live}<span class="mini-tag live-pill">iOS LIVE</span>{/if}
+            {#if previewItem.visibility === 'locked'}<span class="mini-tag lock-pill">LOCKED</span>{/if}
+          </div>
+          <button class="btn-mini" onclick={() => (previewItem = null)}>关闭</button>
+        </div>
+
+        <div class="modal-media">
+          {#if previewItem.type === 'VIDEO'}
+            <!-- svelte-ignore a11y_media_has_caption -->
+            <video controls autoplay playsinline src={withUser(`/api/assets/${previewItem.id}/video`)}></video>
+          {:else}
+            <img src={withUser(`/api/assets/${previewItem.id}/thumbnail?size=preview`)} alt={previewItem.original_name} />
+          {/if}
+        </div>
+
+        <div class="modal-meta mono">
+          <div><b>状态:</b> {previewItem.state} (Batch #{previewItem.batch_seq}) · <b>可见性:</b> {previewItem.visibility} · <b>大小:</b> {fmtBytes(previewItem.size)}</div>
+          {#if previewItem.live_video_id}
+            <div><b>iOS 实况伴生 MOV ID:</b> {previewItem.live_video_id}</div>
+          {/if}
+          <div><b>时间线:</b> 入队 {fmtTime(previewItem.queued_at)} / 拉取 {fmtTime(previewItem.pulled_at)} / 释放 {fmtTime(previewItem.freed_at)} / 归档 {fmtTime(previewItem.synced_at)}</div>
+          {#if previewDetail}
+            <div><b>拍摄时间:</b> {fmtTime(previewDetail.localDateTime)}</div>
+            <div class="path-line"><b>NAS 路径:</b> {previewDetail.originalPath}</div>
+          {/if}
+        </div>
+
+        <div class="modal-foot">
+          <a class="btn-primary link-a" href={`${status.immich_external_url}/photos/${previewItem.id}`} target="_blank" rel="noreferrer">
+            ↗ 在 Immich 中打开
+          </a>
+          {#if previewItem.state === 'SKIPPED'}
+            <button class="btn-ghost" disabled={busy} onclick={() => act(`/api/assets/${previewItem!.id}/unskip`, '已恢复同步')}>恢复同步</button>
+          {:else if previewItem.state !== 'SYNCED'}
+            <button class="btn-danger" disabled={busy} onclick={() => { act(`/api/assets/${previewItem!.id}/skip`, '已永久跳过'); previewItem = null; }}>永久跳过</button>
+          {/if}
+        </div>
+      </div>
+    </div>
+  {/if}
+</div>
+
+<style>
+  .root {
+    --bg: #1e2030;
+    --panel: #24273a;
+    --well: #181926;
+    --border: #363a4f;
+    --border-soft: #2d3145;
+    --text: #cad3f5;
+    --text-strong: #f4dbd6;
+    --muted: #939ab7;
+    --green: #a6da95;
+    --teal: #8bd5ca;
+    --sky: #7dc4e4;
+    --peach: #f5a97f;
+    --yellow: #eed49f;
+    --lavender: #b7bdf8;
+    --mauve: #c6a0f6;
+    --pink: #f5bde6;
+    --red: #ed8796;
+    --on-accent: #181926;
+    --btn-bg: #363a4f;
+    --primary-bg: #c6a0f6;
+    --primary-text: #181926;
+    --primary-border: #c6a0f6;
+    --danger-bg: rgba(237, 135, 150, 0.18);
+    --danger-text: #ed8796;
+    min-height: 100vh;
+    background: var(--bg);
+    color: var(--text);
+    font-family: system-ui, -apple-system, sans-serif;
+    font-size: 13px;
+  }
+
+  .root[data-theme='light'] {
+    --bg: #eff1f5;
+    --panel: #ffffff;
+    --well: #e6e9ef;
+    --border: #ccd0da;
+    --border-soft: #e6e9ef;
+    --text: #4c4f69;
+    --text-strong: #1e1e2e;
+    --muted: #6c6f85;
+    --green: #40a02b;
+    --teal: #179299;
+    --sky: #04a5e5;
+    --peach: #fe640b;
+    --yellow: #df8e1d;
+    --lavender: #7287fd;
+    --mauve: #8839ef;
+    --pink: #ea76cb;
+    --red: #d20f39;
+    --on-accent: #ffffff;
+    --btn-bg: #e6e9ef;
+    --primary-bg: #8839ef;
+    --primary-text: #ffffff;
+    --primary-border: #8839ef;
+    --danger-bg: #fdecef;
+    --danger-text: #d20f39;
+  }
+
+  @media (prefers-color-scheme: light) {
+    .root[data-theme='auto'] {
+      --bg: #eff1f5;
+      --panel: #ffffff;
+      --well: #e6e9ef;
+      --border: #ccd0da;
+      --border-soft: #e6e9ef;
+      --text: #4c4f69;
+      --text-strong: #1e1e2e;
+      --muted: #6c6f85;
+      --green: #40a02b;
+      --teal: #179299;
+      --sky: #04a5e5;
+      --peach: #fe640b;
+      --yellow: #df8e1d;
+      --lavender: #7287fd;
+      --mauve: #8839ef;
+      --pink: #ea76cb;
+      --red: #d20f39;
+      --on-accent: #ffffff;
+      --btn-bg: #e6e9ef;
+      --primary-bg: #8839ef;
+      --primary-text: #ffffff;
+      --primary-border: #8839ef;
+      --danger-bg: #fdecef;
+      --danger-text: #d20f39;
+    }
+  }
+
+  :global(body) { margin: 0; }
+  .mono { font-family: 'Maple Mono NF CN', ui-monospace, SFMono-Regular, Menlo, monospace; font-variant-numeric: tabular-nums; }
+  .shell { max-width: 1180px; margin: 0 auto; padding: 14px 16px 48px; display: flex; flex-direction: column; gap: 12px; }
+
+  .topbar { position: relative; overflow: hidden; display: flex; justify-content: space-between; align-items: center; padding: 12px 14px 10px; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; flex-wrap: wrap; gap: 8px; box-shadow: 0 2px 10px rgba(0, 0, 0, 0.05); }
+  .topbar::before { content: ''; position: absolute; inset: 0 0 auto 0; height: 3px; background: linear-gradient(90deg, var(--mauve), var(--pink), var(--peach), var(--yellow), var(--green), var(--sky)); }
+
+  .brand { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .title { font-weight: 800; letter-spacing: 0.05em; color: var(--text-strong); }
+  .tag { background: rgba(234, 118, 203, 0.16); color: var(--pink); border: 1px solid rgba(234, 118, 203, 0.35); padding: 2px 9px; border-radius: 999px; font-size: 11px; font-weight: 700; }
+  .live-badge { background: rgba(139, 213, 202, 0.16); color: var(--teal); border: 1px solid var(--teal); padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; }
+  .led { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+  .led.active { background: var(--green); box-shadow: 0 0 8px var(--green); }
+  .top-actions { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+  .mode-on { border-color: var(--teal); color: var(--teal); }
+
+  .user-tabs, .theme-group, .win-tabs { display: inline-flex; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; background: var(--well); padding: 2px; gap: 2px; flex-wrap: wrap; }
+  .user-tabs button, .theme-group button, .win-tabs button { border: 0; border-radius: 4px; padding: 3px 9px; font-size: 11px; font-weight: 600; background: transparent; color: var(--text); opacity: 0.65; }
+  .user-tabs button:hover, .theme-group button:hover, .win-tabs button:hover { opacity: 1; }
+  .user-tabs button.active, .theme-group button.active, .win-tabs button.active { background: var(--mauve); color: var(--on-accent); opacity: 1; font-weight: 800; box-shadow: 0 1px 4px rgba(0, 0, 0, 0.25); }
+
+  .active-batch-strip { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 8px; flex-wrap: wrap; }
+  .win-bar { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px; flex-wrap: wrap; }
+  .custom-win { display: flex; align-items: center; gap: 4px; font-size: 11px; color: var(--muted); }
+  .custom-win input { width: 58px; padding: 3px 5px; background: var(--well); border: 1px solid var(--border); color: var(--text); border-radius: 4px; font-size: 11px; }
+  .speed-ctrl { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .user-strip { display: flex; align-items: center; gap: 10px; padding: 4px 2px; }
+  .overview-panel { border-top: 3px solid var(--teal); }
+  .member-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; }
+  .member-card { text-align: left; display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; background: var(--well); border: 1px solid var(--border); border-radius: 6px; }
+  .member-card.member-active { border-color: var(--m-color); box-shadow: 0 0 0 1px var(--m-color); }
+  .member-top { display: flex; justify-content: space-between; align-items: center; width: 100%; }
+  .member-name { font-weight: 700; color: var(--text-strong); }
+  .member-bar { width: 100%; height: 6px; background: var(--panel); border-radius: 99px; overflow: hidden; }
+  .member-fill { height: 100%; border-radius: 99px; }
+  .member-sub { font-size: 11px; color: var(--muted); }
+
+  .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 14px; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.03); }
+  .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(235px, 1fr)); gap: 12px; }
+  .kpi-grid > .panel:nth-child(1) { border-top: 3px solid var(--mauve); }
+  .kpi-grid > .panel:nth-child(2) { border-top: 3px solid var(--green); }
+  .kpi-grid > .panel:nth-child(3) { border-top: 3px solid var(--peach); }
+  .kpi-grid > .panel:nth-child(4) { border-top: 3px solid var(--sky); }
+
+  .kpi-top { display: flex; justify-content: space-between; align-items: center; gap: 6px; margin-bottom: 6px; }
+  .kpi-label { font-size: 11px; color: var(--muted); letter-spacing: 0.06em; font-weight: 700; }
+  .kpi-pill { font-size: 11px; font-weight: 700; padding: 2px 7px; border-radius: 99px; background: var(--well); border: 1px solid var(--border); color: var(--text); }
+  .green-pill { color: var(--green); border-color: rgba(64, 160, 43, 0.35); }
+  .peach-pill { color: var(--peach); border-color: rgba(254, 100, 11, 0.35); }
+  .sky-pill { color: var(--sky); border-color: rgba(4, 165, 229, 0.35); }
+
+  .donut-row { display: flex; align-items: center; gap: 12px; margin-top: 2px; }
+  .donut-svg { width: 54px; height: 54px; flex-shrink: 0; }
+  .dual-metrics { display: flex; flex-direction: column; gap: 5px; font-size: 12px; }
+  .dual-line { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+  .kpi-val { font-size: 26px; font-weight: 800; line-height: 1.1; margin: 2px 0 6px; font-variant-numeric: tabular-nums; }
+  .kpi-foot { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 11px; color: var(--muted); }
+  .micro-pill { padding: 1px 6px; border-radius: 4px; font-size: 10px; font-weight: 700; }
+  .skip-pill { background: rgba(234, 118, 203, 0.16); color: var(--pink); }
+
+  .panel-header { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
+  .fixed-head { min-height: 22px; }
+  .panel-title { font-size: 11px; font-weight: 700; letter-spacing: 0.07em; color: var(--muted); }
+  .hover-readout { font-size: 11px; color: var(--text); display: flex; align-items: center; gap: 6px; }
+
+  .green { color: var(--green); }
+  .teal { color: var(--teal); }
+  .peach { color: var(--peach); }
+  .sky { color: var(--sky); }
+  .mauve { color: var(--mauve); }
+  .muted { color: var(--muted); font-size: 12px; }
+  .green-bg { background: var(--green); }
+  .peach-bg { background: var(--peach); }
+  .sky-bg { background: var(--sky); }
+  .lavender-bg { background: var(--lavender); }
+  .mauve-bg { background: var(--mauve); }
+  .pink-bg { background: var(--pink); }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 2px; }
+
+  .charts-row { display: grid; grid-template-columns: 1.15fr 1fr; gap: 12px; }
+  .chart-wide { grid-column: 1 / -1; }
+  @media (max-width: 860px) { .charts-row { grid-template-columns: 1fr; } }
+
+  .line-box { position: relative; height: 104px; background: var(--well); border: 1px solid var(--border); border-radius: 6px; padding: 6px; box-sizing: border-box; }
+  .line-svg { width: 100%; height: 100%; display: block; }
+  .day-hits { position: absolute; inset: 0; display: flex; }
+  .hit-slice { flex: 1; cursor: crosshair; }
+
+  .vol-split-wrap { margin-bottom: 10px; }
+  .vol-split-bar { display: flex; height: 9px; background: var(--well); border-radius: 99px; overflow: hidden; border: 1px solid var(--border); }
+  .vol-split-bar div { height: 100%; }
+  .vol-labels { display: flex; gap: 12px; font-size: 11px; margin-top: 5px; flex-wrap: wrap; }
+
+  .batch-bars { display: flex; align-items: stretch; gap: 6px; height: 96px; padding: 8px; background: var(--well); border: 1px solid var(--border); border-radius: 6px; overflow-x: auto; }
+  .b-slot { flex: 1 0 26px; max-width: 44px; display: flex; flex-direction: column; align-items: center; cursor: crosshair; }
+  .b-slot:hover { background: rgba(198, 160, 246, 0.12); border-radius: 4px; }
+  .b-well { flex: 1; width: 70%; display: flex; align-items: flex-end; }
+  .b-fill { width: 100%; border-radius: 2px 2px 0 0; }
+
+  .css-bars { position: relative; display: flex; align-items: stretch; gap: 4px; height: 128px; padding: 10px 8px 6px; background: var(--well); border: 1px solid var(--border); border-radius: 6px; overflow-x: auto; }
+  .grid-lines { position: absolute; inset: 10px 8px 24px; display: flex; flex-direction: column; justify-content: space-between; pointer-events: none; }
+  .grid-lines div { border-top: 1px dashed var(--border); opacity: 0.65; }
+  .bar-slot { position: relative; z-index: 1; flex: 1 0 24px; display: flex; flex-direction: column; align-items: center; cursor: crosshair; }
+  .bar-slot:hover { background: rgba(198, 160, 246, 0.12); border-radius: 4px; }
+  .bar-well { flex: 1; width: 65%; max-width: 24px; display: flex; flex-direction: column; justify-content: flex-end; gap: 1px; }
+  .seg { width: 100%; border-radius: 2px; }
+  .bar-year { margin-top: 6px; font-size: 10px; color: var(--muted); line-height: 1; }
+
+  .stepper { display: flex; gap: 6px; font-size: 12px; color: var(--muted); flex-wrap: wrap; }
+  .stepper .step-on { color: var(--peach); font-weight: 800; }
+  .stepper .sep { opacity: 0.4; }
+  .limit-editor { display: flex; align-items: center; gap: 8px; font-size: 11px; color: var(--muted); flex-wrap: wrap; }
+  .limit-editor select, .limit-editor input { padding: 3px 6px; background: var(--well); border: 1px solid var(--border); color: var(--text); border-radius: 4px; font-size: 11px; }
+  .limit-editor input[type='number'] { width: 56px; }
+
+  .batch-bar { display: flex; justify-content: space-between; align-items: center; padding: 10px 12px; background: var(--well); border: 1px solid var(--border); border-radius: 6px; gap: 12px; flex-wrap: wrap; }
+  .vol-progress { display: flex; height: 6px; background: var(--sky); border-radius: 99px; overflow: hidden; margin-top: 10px; opacity: 0.9; }
+  .vol-progress div { height: 100%; transition: width 0.3s ease; }
+
+  .actions { display: flex; gap: 8px; flex-wrap: wrap; }
+  .filter-bar { display: flex; justify-content: space-between; align-items: center; margin-top: 10px; flex-wrap: wrap; gap: 8px; }
+  .tabs, .pager { display: flex; gap: 4px; align-items: center; flex-wrap: wrap; }
+  .tabs button.tab-on { background: var(--lavender); color: var(--on-accent); border-color: var(--lavender); }
+
+  button, .link-a { border: 1px solid var(--border); border-radius: 6px; padding: 5px 11px; font-size: 12px; font-weight: 600; cursor: pointer; background: var(--btn-bg); color: var(--text); text-decoration: none; display: inline-flex; align-items: center; }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
+  .btn-primary { background: var(--primary-bg); border-color: var(--primary-border); color: var(--primary-text); }
+  .btn-danger { background: var(--danger-bg); border-color: var(--red); color: var(--danger-text); }
+  .btn-ghost { background: var(--well); }
+  .btn-mini { padding: 3px 8px; font-size: 11px; margin-left: 4px; }
+  .link-btn { border: 0; background: transparent; padding: 0; color: var(--sky); font-weight: 600; text-align: left; }
+  .armed { background: var(--yellow) !important; border-color: var(--yellow) !important; color: #181926 !important; }
+
+  .ap-title-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .status-pill { display: inline-flex; align-items: center; gap: 6px; padding: 2px 9px; border-radius: 999px; font-size: 11px; font-weight: 600; border: 1px solid var(--border); background: var(--well); color: var(--muted); }
+  .pill-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
+  .pill-armed { color: var(--green); border-color: var(--green); background: rgba(166, 218, 149, 0.12); }
+  .pill-armed .pill-dot { background: var(--green); box-shadow: 0 0 6px var(--green); }
+  .pill-standby { color: var(--yellow); border-color: var(--yellow); background: rgba(238, 212, 159, 0.12); }
+  .pill-standby .pill-dot { background: var(--yellow); }
+
+  .ap-grid { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+  .toggle { display: flex; align-items: center; gap: 6px; font-size: 12px; cursor: pointer; }
+  .num-in { display: flex; align-items: center; gap: 6px; font-size: 12px; }
+  .num-in input { width: 54px; padding: 4px 6px; background: var(--well); border: 1px solid var(--border); color: var(--text); border-radius: 5px; }
+  .trace-box { display: flex; gap: 6px; flex-wrap: wrap; }
+  .trace-box select, .trace-box input { padding: 4px 8px; background: var(--well); border: 1px solid var(--border); color: var(--text); border-radius: 5px; font-size: 12px; }
+  .trace-box input { width: 190px; }
+
+  .banner { padding: 8px 12px; border-radius: 6px; border: 1px solid; font-size: 12px; }
+  .banner.err { background: rgba(237, 135, 150, 0.14); border-color: var(--red); color: var(--red); }
+  .banner.ok { background: rgba(166, 218, 149, 0.14); border-color: var(--green); color: var(--green); }
+
+  .thumb-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(124px, 1fr)); gap: 8px; margin-top: 10px; }
+  .thumb { position: relative; aspect-ratio: 1; background: var(--well); border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
+  .thumb.pulled { border-color: var(--peach); }
+  .thumb.freed { border-color: var(--green); }
+  .thumb.selected { outline: 3px solid var(--mauve); outline-offset: -3px; }
+  .thumb-open { width: 100%; height: 100%; padding: 0; border: 0; background: transparent; display: block; }
+  .thumb-open img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .badge-tl { position: absolute; top: 4px; left: 4px; padding: 1px 5px; border-radius: 3px; font-size: 9px; font-weight: 800; pointer-events: none; }
+  .mini-tag { padding: 1px 5px; border-radius: 3px; font-size: 10px; font-weight: 700; margin-left: 5px; }
+  .live-pill { background: rgba(198, 160, 246, 0.25); color: var(--mauve); }
+  .lock-pill { background: rgba(237, 135, 150, 0.25); color: var(--red); }
+  .seq-pill { background: rgba(139, 213, 202, 0.88); color: #181926; }
+  .badge-tl.live-pill { background: rgba(198, 160, 246, 0.9); color: #181926; }
+  .badge-tl.lock-pill { background: rgba(237, 135, 150, 0.9); color: #181926; }
+
+  .check-box { position: absolute; top: 5px; right: 5px; width: 18px; height: 18px; border-radius: 4px; background: rgba(24, 25, 38, 0.85); border: 2px solid var(--mauve); color: var(--mauve); display: flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 900; pointer-events: none; }
+  .skip-btn { position: absolute; top: 4px; right: 4px; padding: 2px 6px; font-size: 10px; background: rgba(24, 25, 38, 0.85); color: #cad3f5; border: 1px solid #494d64; opacity: 0; transition: opacity 0.15s; }
+  .thumb:hover .skip-btn { opacity: 1; }
+  .thumb-meta { position: absolute; inset: auto 0 0 0; padding: 3px 6px; font-size: 10px; background: rgba(24, 25, 38, 0.82); color: #cad3f5; display: flex; justify-content: space-between; pointer-events: none; }
+
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th { text-align: left; color: var(--muted); font-size: 11px; padding: 6px 8px; border-bottom: 1px solid var(--border); }
+  td { padding: 7px 8px; border-bottom: 1px solid var(--border-soft); vertical-align: middle; }
+  .mini-thumb { width: 42px; height: 42px; padding: 0; border-radius: 5px; overflow: hidden; border: 1px solid var(--border); }
+  .mini-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .state-badge { background: rgba(245, 189, 230, 0.16); color: var(--pink); padding: 2px 7px; border-radius: 4px; font-size: 11px; font-weight: 700; }
+
+  .inspect-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; flex-wrap: wrap; gap: 6px; }
+  .mini-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 6px; }
+  .mini-row-btn { display: flex; align-items: center; gap: 8px; padding: 4px 6px; background: var(--panel); text-align: left; }
+  .mini-row-btn img { width: 34px; height: 34px; object-fit: cover; border-radius: 4px; flex-shrink: 0; }
+  .mini-row-info { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 11px; }
+
+  .modal-backdrop { position: fixed; inset: 0; background: rgba(17, 17, 27, 0.72); backdrop-filter: blur(4px); display: flex; align-items: center; justify-content: center; padding: 16px; z-index: 50; }
+  .modal-card { width: 100%; max-width: 760px; max-height: 92vh; overflow-y: auto; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px; display: flex; flex-direction: column; gap: 12px; }
+  .modal-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .modal-media { background: var(--well); border-radius: 6px; display: flex; justify-content: center; align-items: center; max-height: 55vh; overflow: hidden; }
+  .modal-media img, .modal-media video { max-width: 100%; max-height: 55vh; display: block; }
+  .modal-meta { font-size: 11px; display: flex; flex-direction: column; gap: 4px; background: var(--well); padding: 10px; border-radius: 6px; border: 1px solid var(--border); }
+  .path-line { word-break: break-all; color: var(--muted); }
+  .modal-foot { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
+</style>

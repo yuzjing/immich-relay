@@ -189,42 +189,18 @@
   let hoverSpeedIdx = $state<number | null>(null);
   let hoverBatch = $state<BatchSummary | null>(null);
 
-  // 0 表示查看全部活跃批次合并池；>0 表示聚焦某个具体批次
   let selectedActiveSeq = $state(0);
   let previewExpanded = $state(
     typeof localStorage !== 'undefined' ? localStorage.getItem('relay_preview_open') !== '0' : true
   );
-  let selectMode = $state(false);
-  let selectedIDs = $state<string[]>([]);
-  const selectedSet = $derived(new Set(selectedIDs));
-
-  function toggleSelectMode() {
-    selectMode = !selectMode;
-    if (!selectMode) selectedIDs = [];
-  }
-
-  function toggleItemSelect(id: string) {
-    if (selectedSet.has(id)) {
-      selectedIDs = selectedIDs.filter((x) => x !== id);
-    } else {
-      selectedIDs = [...selectedIDs, id];
-    }
-  }
-
-  function selectAllPage() {
-    const next = new Set(selectedIDs);
-    for (const it of pagedItems) next.add(it.id);
-    selectedIDs = Array.from(next);
-  }
-
-  function selectAllFiltered() {
-    const next = new Set(selectedIDs);
-    for (const it of filteredBatchItems) next.add(it.id);
-    selectedIDs = Array.from(next);
-  }
   let batchFilter = $state<'ALL' | 'QUEUED' | 'PULLED' | 'FREED_ON_PIXEL' | 'VIDEO' | 'LIVE'>('ALL');
   let batchPage = $state(0);
   const PAGE_SIZE = 40;
+
+  // 多选状态
+  let selectMode = $state(false);
+  let selectedIDs = $state<string[]>([]);
+  const selectedSet = $derived(new Set(selectedIDs));
 
   let limitMode = $state<LimitMode>('size');
   let limitGB = $state(50);
@@ -243,11 +219,20 @@
     last_result: ''
   });
 
+  // 追溯与审计折叠/翻页状态
+  let auditExpanded = $state(true);
+  let batchHistPage = $state(0);
+  const HIST_PAGE_SIZE = 6;
+
   let traceQuery = $state('');
   let traceState = $state('ALL');
   let traceResults = $state<RelayItem[]>([]);
+
   let inspectedSeq = $state<number | null>(null);
   let inspectedItems = $state<RelayItem[]>([]);
+  let inspectPage = $state(0);
+  const INSPECT_PAGE_SIZE = 24;
+
   let previewItem = $state<RelayItem | null>(null);
   let previewDetail = $state<AssetDetail | null>(null);
 
@@ -256,7 +241,6 @@
   const userParam = $derived(currentUserSlug ? `user=${encodeURIComponent(currentUserSlug)}` : '');
   const activeBatches = $derived(status?.active_batches ?? []);
 
-  // 全活跃批次合并项（用于 KPI、进度、以及在“全部活跃”下展示）
   const allActiveItems = $derived.by(() => {
     const out: RelayItem[] = [];
     for (const b of activeBatches) {
@@ -269,7 +253,6 @@
     return out;
   });
 
-  // 当前选中的局部或全部活跃项
   const viewItems = $derived.by(() => {
     if (selectedActiveSeq === 0) return allActiveItems;
     const found = activeBatches.find((b) => b.batch_seq === selectedActiveSeq);
@@ -319,26 +302,44 @@
   const totalPages = $derived(Math.max(1, Math.ceil(filteredBatchItems.length / PAGE_SIZE)));
   const pagedItems = $derived(filteredBatchItems.slice(batchPage * PAGE_SIZE, (batchPage + 1) * PAGE_SIZE));
 
+  // 审计分页
+  const histBatches = $derived(status?.batches ?? []);
+  const histTotalPages = $derived(Math.max(1, Math.ceil(histBatches.length / HIST_PAGE_SIZE)));
+  const pagedHistBatches = $derived(
+    histBatches.slice(batchHistPage * HIST_PAGE_SIZE, (batchHistPage + 1) * HIST_PAGE_SIZE)
+  );
+  const inspectTotalPages = $derived(Math.max(1, Math.ceil(inspectedItems.length / INSPECT_PAGE_SIZE)));
+  const pagedInspectedItems = $derived(
+    inspectedItems.slice(inspectPage * INSPECT_PAGE_SIZE, (inspectPage + 1) * INSPECT_PAGE_SIZE)
+  );
+
+  // 同心双环：外环按数量，内环按体积
   const coverageStats = $derived.by(() => {
     const s = status?.synced_count ?? 0;
     const q = status?.queued_count ?? 0;
     const p = status?.pending_count ?? 0;
     const k = status?.skipped_count ?? 0;
+    const managedCount = Math.max(1, s + q + p);
     const total = Math.max(1, s + q + p + k);
 
     const sb = status?.synced_bytes ?? 0;
     const qb = status?.queued_bytes ?? 0;
     const pb = status?.pending_bytes ?? 0;
     const totalBytes = Math.max(1, sb + qb + pb);
+    const bytesPctNum = (sb / totalBytes) * 100;
 
     const pS = (s / total) * 100;
     const pQ = (q / total) * 100;
     const pP = (p / total) * 100;
     const pK = (k / total) * 100;
     return {
-      countPct: ((s / Math.max(1, s + q + p)) * 100).toFixed(1),
-      bytesPct: ((sb / totalBytes) * 100).toFixed(1),
+      syncedCount: s,
+      managedCount: s + q + p,
+      syncedBytes: sb,
       totalBytes: sb + qb + pb,
+      countPct: ((s / managedCount) * 100).toFixed(1),
+      bytesPctNum,
+      bytesPct: bytesPctNum.toFixed(1),
       segs: [
         { len: pS, off: 25, color: 'var(--green)' },
         { len: pQ, off: 25 - pS, color: 'var(--peach)' },
@@ -469,6 +470,31 @@
     }
   }
 
+  function toggleSelectMode() {
+    selectMode = !selectMode;
+    if (!selectMode) selectedIDs = [];
+  }
+
+  function toggleItemSelect(id: string) {
+    if (selectedSet.has(id)) {
+      selectedIDs = selectedIDs.filter((x) => x !== id);
+    } else {
+      selectedIDs = [...selectedIDs, id];
+    }
+  }
+
+  function selectAllPage() {
+    const next = new Set(selectedIDs);
+    for (const it of pagedItems) next.add(it.id);
+    selectedIDs = Array.from(next);
+  }
+
+  function selectAllFiltered() {
+    const next = new Set(selectedIDs);
+    for (const it of filteredBatchItems) next.add(it.id);
+    selectedIDs = Array.from(next);
+  }
+
   function toggleMultiUser() {
     multiUserMode = !multiUserMode;
     if (typeof localStorage !== 'undefined') {
@@ -547,9 +573,11 @@
   async function switchUser(slug: string) {
     currentUserSlug = slug;
     selectedActiveSeq = 0;
+    selectedIDs = [];
     inspectedSeq = null;
     traceResults = [];
     batchPage = 0;
+    batchHistPage = 0;
     await refresh(false);
   }
 
@@ -571,11 +599,11 @@
       livePhotoMode = data.live_photo_mode || 'still_only';
       includeLocked = !!data.include_locked;
 
-      // 若选中的批次已归档闭合，自动退回 0（全部活跃）
       if (selectedActiveSeq > 0 && !(data.active_batches ?? []).some((b: BatchLease) => b.batch_seq === selectedActiveSeq)) {
         selectedActiveSeq = 0;
       }
       if (batchPage >= Math.ceil(filteredBatchItems.length / PAGE_SIZE)) batchPage = 0;
+      if (batchHistPage >= Math.ceil((data.batches ?? []).length / HIST_PAGE_SIZE)) batchHistPage = 0;
     } catch (e) {
       errorMsg = e instanceof Error ? e.message : String(e);
     }
@@ -620,6 +648,7 @@
     if (res.ok) {
       inspectedSeq = seq;
       inspectedItems = data.items ?? [];
+      inspectPage = 0;
     }
   }
 
@@ -756,34 +785,59 @@
         </div>
       {/if}
 
-      <!-- 1. 四维全对齐 KPI 卡片 -->
+      <!-- 1. 四维全对齐 KPI 卡片（重做双环同心 COVERAGE） -->
       <section class="kpi-grid">
         <div class="panel kpi">
           <div class="kpi-top">
-            <span class="kpi-label">COVERAGE</span>
-            <span class="kpi-pill mono">体积 {coverageStats.bytesPct}%</span>
+            <span class="kpi-label">COVERAGE (同心双环)</span>
+            <span class="kpi-pill mono">{fmtBytes(coverageStats.totalBytes)}</span>
           </div>
           <div class="donut-row">
             <svg viewBox="0 0 42 42" class="donut-svg">
-              <circle cx="21" cy="21" r="15.915" fill="transparent" stroke="var(--well)" stroke-width="5" />
+              <!-- 外环：按数量分布 -->
+              <circle cx="21" cy="21" r="16.5" pathLength="100" fill="transparent" stroke="var(--well)" stroke-width="3.8" />
               {#each coverageStats.segs as seg}
                 {#if seg.len > 0}
                   <circle
                     cx="21"
                     cy="21"
-                    r="15.915"
+                    r="16.5"
+                    pathLength="100"
                     fill="transparent"
                     stroke={seg.color}
-                    stroke-width="5"
+                    stroke-width="3.8"
                     stroke-dasharray={`${seg.len} ${100 - seg.len}`}
                     stroke-dashoffset={seg.off}
                   />
                 {/if}
               {/each}
+              <!-- 内环：按体积已上云 -->
+              <circle cx="21" cy="21" r="11" pathLength="100" fill="transparent" stroke="var(--well)" stroke-width="3.2" />
+              <circle
+                cx="21"
+                cy="21"
+                r="11"
+                pathLength="100"
+                fill="transparent"
+                stroke="var(--mauve)"
+                stroke-width="3.2"
+                stroke-dasharray={`${coverageStats.bytesPctNum} ${100 - coverageStats.bytesPctNum}`}
+                stroke-dashoffset="25"
+              />
             </svg>
-            <div>
-              <div class="kpi-val mauve">{coverageStats.countPct}%</div>
-              <div class="kpi-sub mono">全库 {fmtBytes(coverageStats.totalBytes)}</div>
+            <div class="dual-metrics mono">
+              <div class="dual-line">
+                <span class="dot green-bg"></span>
+                <span class="muted">数量</span>
+                <strong class="green">{coverageStats.countPct}%</strong>
+                <span class="muted">({coverageStats.syncedCount.toLocaleString()}/{coverageStats.managedCount.toLocaleString()})</span>
+              </div>
+              <div class="dual-line">
+                <span class="dot mauve-bg"></span>
+                <span class="muted">体积</span>
+                <strong class="mauve">{coverageStats.bytesPct}%</strong>
+                <span class="muted">({fmtBytes(coverageStats.syncedBytes)})</span>
+              </div>
             </div>
           </div>
         </div>
@@ -982,7 +1036,7 @@
         {/if}
       </section>
 
-      <!-- 3. 多活跃批次控制中心 (支持上批未释放完继续锁下一批) -->
+      <!-- 3. 多活跃批次控制中心 -->
       <section class="panel">
         <div class="panel-header">
           <div class="stepper">
@@ -1008,9 +1062,7 @@
               <input type="number" min="10" max="50000" bind:value={limitCount} /><span>项</span>
             {/if}
 
-            <select
-              title="仅针对 iPhone 分体式实况 (HEIC+MOV)；Android 单文件动态照片始终原画同步"
-            >
+            <select bind:value={livePhotoMode} title="仅针对 iPhone 分体式实况 (HEIC+MOV)；Android 单文件动态照片始终原画同步">
               <option value="skip_live">iOS实况(HEIC+MOV): 跳过留待最后</option>
               <option value="still_only">iOS实况(HEIC+MOV): 仅传高清主图</option>
               <option value="pair">iOS实况(HEIC+MOV): 成对双传</option>
@@ -1039,7 +1091,6 @@
           </div>
         </div>
 
-        <!-- 多活跃批次切换栏 -->
         {#if activeBatches.length > 0}
           <div class="active-batch-strip">
             <div class="win-tabs">
@@ -1060,29 +1111,38 @@
         {/if}
 
         <div class="batch-bar">
-          <div class="mono">
-            {#if viewItems.length > 0}
-              {selectedActiveSeq === 0 ? `ALL ACTIVE (${activeBatches.length}批)` : `BATCH #${selectedActiveSeq}`} · {viewItems.length} 项 ({fmtBytes(viewBytesTotal)}) · 已拉取 {viewPulledCount} · 已释放 {viewFreedCount}
-            {:else}
-              IDLE · 策略:
-              {#if status.limit_mode === 'size'}{status.max_batch_gb} GiB
-              {:else if status.limit_mode === 'count'}{status.max_batch_count} 项
-              {:else}{status.max_batch_gb} GiB/{status.max_batch_count} 项{/if}
-              · iOS实况: {status.live_photo_mode} · 锁定箱: {status.include_locked ? '包含' : '跳过'}
-            {/if}
+          <div>
+            <div class="mono">
+              {#if viewItems.length > 0}
+                {selectedActiveSeq === 0 ? `ALL ACTIVE (${activeBatches.length}批)` : `BATCH #${selectedActiveSeq}`} · {viewItems.length} 项 ({fmtBytes(viewBytesTotal)}) · 已拉取 {viewPulledCount} · 已释放 {viewFreedCount}
+              {:else}
+                IDLE · 当前无活跃队列
+              {/if}
+            </div>
+            <div class="muted mono" style="font-size:11px;margin-top:3px;">
+              生效策略:
+              {#if status.limit_mode === 'size'}按容量 {status.max_batch_gb} GiB
+              {:else if status.limit_mode === 'count'}按数量 {status.max_batch_count} 项
+              {:else}双限 {status.max_batch_gb} GiB/{status.max_batch_count} 项{/if}
+              · iOS实况={status.live_photo_mode === 'skip_live' ? '跳过' : status.live_photo_mode === 'still_only' ? '仅主图' : '双传'}
+              · 锁定箱={status.include_locked ? '包含' : '跳过'}
+            </div>
           </div>
 
           <div class="actions">
-            <!-- 只要没有未拉取的 QUEUED 项且手机水位足够，随时允许继续锁定下一批 -->
             <button
               class="btn-primary"
-              disabled={busy || !canLockNext}
-              title={allQueuedCount > 0 ? '请先在 Pixel 拉取完当前 QUEUED 项' : '锁定下一批增量资产加入 WebDAV 队列'}
+              disabled={busy || !canLockNext || policyDirty}
+              title={policyDirty ? '策略已修改，请先点击右上角「保存策略」' : allQueuedCount > 0 ? '请先在 Pixel 拉取完当前 QUEUED 项' : '锁定下一批增量资产加入 WebDAV 队列'}
               onclick={() => act('/api/batch/next', '已锁定新批次加入 WebDAV 队列，请在 Pixel XL 运行 RoundSync 拉取')}
             >
-              {allQueuedCount > 0
-                ? `等待拉取 (${allQueuedCount} 项)`
-                : `锁定下一批 (${status.limit_mode === 'count' ? `${status.max_batch_count} 项` : `${status.max_batch_gb} GB`})`}
+              {#if policyDirty}
+                请先保存策略
+              {:else if allQueuedCount > 0}
+                等待拉取 ({allQueuedCount} 项)
+              {:else}
+                锁定下一批 ({status.limit_mode === 'count' ? `${status.max_batch_count} 项` : `${status.max_batch_gb} GB`})
+              {/if}
             </button>
 
             {#if selectedIDs.length > 0}
@@ -1114,7 +1174,6 @@
               </button>
             {/if}
 
-            <!-- 常显提交已释放按钮，数量为 0 时禁用提示 -->
             {#if selectedActiveSeq === 0}
               <button
                 class={allFreedCount > 0 ? 'btn-primary' : 'btn-ghost'}
@@ -1297,120 +1356,147 @@
         </div>
       </section>
 
-      <!-- 5. 全链路资产追溯 & 审计 -->
+      <!-- 5. 全链路资产追溯 & 审计 (支持折叠 + 双层翻页) -->
       <section class="panel">
         <div class="panel-header">
-          <span class="panel-title">TRACEABILITY & AUDIT LOG (全链路追溯 & 撤回)</span>
-          <div class="trace-box">
-            <select bind:value={traceState} onchange={runTrace}>
-              <option value="ALL">全部状态</option>
-              <option value="SYNCED">已同步 (SYNCED)</option>
-              <option value="SKIPPED">已跳过 (SKIPPED)</option>
-              <option value="REVERTED">已撤回 (REVERTED)</option>
-              <option value="FREED_ON_PIXEL">已释放 (FREED)</option>
-              <option value="PULLED">已拉取 (PULLED)</option>
-              <option value="QUEUED">队列中 (QUEUED)</option>
-            </select>
-            <input
-              type="text"
-              placeholder="文件名或 Asset ID..."
-              bind:value={traceQuery}
-              onkeydown={(e: KeyboardEvent) => e.key === 'Enter' && runTrace()}
-            />
-            <button class="btn-ghost" onclick={runTrace}>查询</button>
+          <div class="ap-title-row">
+            <button class="btn-mini" onclick={() => (auditExpanded = !auditExpanded)}>
+              {auditExpanded ? '▾ 收起' : '▸ 展开'}
+            </button>
+            <span class="panel-title">TRACEABILITY & AUDIT LOG ({histBatches.length} 批)</span>
           </div>
+          {#if auditExpanded}
+            <div class="trace-box">
+              <select bind:value={traceState} onchange={runTrace}>
+                <option value="ALL">全部状态</option>
+                <option value="SYNCED">已同步 (SYNCED)</option>
+                <option value="SKIPPED">已跳过 (SKIPPED)</option>
+                <option value="REVERTED">已撤回 (REVERTED)</option>
+                <option value="FREED_ON_PIXEL">已释放 (FREED)</option>
+                <option value="PULLED">已拉取 (PULLED)</option>
+                <option value="QUEUED">队列中 (QUEUED)</option>
+              </select>
+              <input
+                type="text"
+                placeholder="文件名或 Asset ID..."
+                bind:value={traceQuery}
+                onkeydown={(e: KeyboardEvent) => e.key === 'Enter' && runTrace()}
+              />
+              <button class="btn-ghost" onclick={runTrace}>查询</button>
+              {#if traceResults.length > 0}
+                <button class="btn-mini" onclick={() => (traceResults = [])}>清除</button>
+              {/if}
+            </div>
+          {/if}
         </div>
 
-        {#if traceResults.length > 0}
-          <div class="table-wrap" style="margin-bottom:14px;">
+        {#if auditExpanded}
+          {#if traceResults.length > 0}
+            <div class="table-wrap" style="margin-bottom:14px;">
+              <table>
+                <thead>
+                  <tr><th>PREVIEW</th><th>BATCH</th><th>FILE / ASSET ID</th><th>STATE</th><th>TIME</th><th style="text-align:right;">ACTION</th></tr>
+                </thead>
+                <tbody class="mono">
+                  {#each traceResults as r (r.row_id)}
+                    <tr>
+                      <td>
+                        <button class="mini-thumb" onclick={() => openPreview(r)}>
+                          <img src={withUser(`/api/assets/${r.id}/thumbnail`)} alt={r.original_name} loading="lazy" />
+                        </button>
+                      </td>
+                      <td>#{r.batch_seq}</td>
+                      <td>
+                        <button class="link-btn" onclick={() => openPreview(r)}>{r.original_name}</button>
+                        {#if r.is_live}<span class="mini-tag live-pill">iOS LIVE</span>{/if}
+                        {#if r.visibility === 'locked'}<span class="mini-tag lock-pill">LOCKED</span>{/if}
+                        <div class="muted" style="font-size:10px;">{r.id}</div>
+                      </td>
+                      <td><span class="state-badge">{r.state}</span></td>
+                      <td>{fmtTime(r.synced_at || r.freed_at || r.pulled_at || r.queued_at)}</td>
+                      <td style="text-align:right;">
+                        <a class="btn-mini link-a" href={`${status.immich_external_url}/photos/${r.id}`} target="_blank" rel="noreferrer">↗ Immich</a>
+                        {#if r.state === 'SKIPPED'}
+                          <button class="btn-mini" disabled={busy} onclick={() => act(`/api/assets/${r.id}/unskip`, `已恢复 ${r.original_name}`)}>恢复同步</button>
+                        {/if}
+                      </td>
+                    </tr>
+                  {/each}
+                </tbody>
+              </table>
+            </div>
+          {/if}
+
+          <div class="table-wrap">
             <table>
               <thead>
-                <tr><th>PREVIEW</th><th>BATCH</th><th>FILE / ASSET ID</th><th>STATE</th><th>TIME</th><th style="text-align:right;">ACTION</th></tr>
+                <tr><th>BATCH</th><th>ACTOR</th><th>CREATED</th><th>PROGRESS</th><th>VOLUME</th><th>STATUS</th><th style="text-align:right;">ACTION</th></tr>
               </thead>
               <tbody class="mono">
-                {#each traceResults as r (r.row_id)}
-                  <tr>
-                    <td>
-                      <button class="mini-thumb" onclick={() => openPreview(r)}>
-                        <img src={withUser(`/api/assets/${r.id}/thumbnail`)} alt={r.original_name} loading="lazy" />
-                      </button>
-                    </td>
-                    <td>#{r.batch_seq}</td>
-                    <td>
-                      <button class="link-btn" onclick={() => openPreview(r)}>{r.original_name}</button>
-                      {#if r.is_live}<span class="mini-tag live-pill">LIVE</span>{/if}
-                      {#if r.visibility === 'locked'}<span class="mini-tag lock-pill">LOCKED</span>{/if}
-                      <div class="muted" style="font-size:10px;">{r.id}</div>
-                    </td>
-                    <td><span class="state-badge">{r.state}</span></td>
-                    <td>{fmtTime(r.synced_at || r.freed_at || r.pulled_at || r.queued_at)}</td>
-                    <td style="text-align:right;">
-                      <a class="btn-mini link-a" href={`${status.immich_external_url}/photos/${r.id}`} target="_blank" rel="noreferrer">↗ Immich</a>
-                      {#if r.state === 'SKIPPED'}
-                        <button class="btn-mini" disabled={busy} onclick={() => act(`/api/assets/${r.id}/unskip`, `已恢复 ${r.original_name}`)}>恢复同步</button>
-                      {/if}
-                    </td>
-                  </tr>
-                {/each}
+                {#if histBatches.length === 0}
+                  <tr><td colspan="7" class="muted" style="text-align:center;padding:16px;">暂无历史批次记录</td></tr>
+                {:else}
+                  {#each pagedHistBatches as b (b.batch_seq)}
+                    <tr>
+                      <td>#{b.batch_seq}</td>
+                      <td>{b.actor}</td>
+                      <td>{fmtTime(b.created_at)}</td>
+                      <td>{b.synced_count}/{b.total_count}</td>
+                      <td>{fmtBytes(b.total_bytes)}</td>
+                      <td><span class:green={b.status === 'COMMITTED'} class:peach={b.status === 'ACTIVE'} class:muted={b.status === 'REVERTED' || b.status === 'ROLLED_BACK'}>{b.status}</span></td>
+                      <td style="text-align:right;">
+                        <button class="btn-mini" onclick={() => inspectBatch(b.batch_seq)}>{inspectedSeq === b.batch_seq ? '收起明细' : '明细'}</button>
+                        {#if b.synced_count > 0 && (b.status === 'COMMITTED' || b.status === 'ACTIVE')}
+                          <button
+                            class="btn-mini"
+                            class:armed={confirmKey === `rev-${b.batch_seq}`}
+                            disabled={busy}
+                            onclick={() => armConfirm(`rev-${b.batch_seq}`, () => act(`/api/batches/${b.batch_seq}/revert`, `已撤回 Batch #${b.batch_seq}`))}
+                          >
+                            {confirmKey === `rev-${b.batch_seq}` ? '确认撤回?' : '撤回标签'}
+                          </button>
+                        {/if}
+                      </td>
+                    </tr>
+                    {#if inspectedSeq === b.batch_seq}
+                      <tr>
+                        <td colspan="7" style="background:var(--well);padding:10px 12px;">
+                          <div class="inspect-head">
+                            <span class="muted">Batch #{b.batch_seq} 明细（共 {inspectedItems.length} 项）</span>
+                            <div class="pager mono">
+                              <button class="btn-mini" disabled={inspectPage === 0} onclick={() => inspectPage--}>&lt;</button>
+                              <span>{inspectPage + 1}/{inspectTotalPages}</span>
+                              <button class="btn-mini" disabled={inspectPage + 1 >= inspectTotalPages} onclick={() => inspectPage++}>&gt;</button>
+                            </div>
+                          </div>
+                          <div class="mini-grid">
+                            {#each pagedInspectedItems as it (it.row_id)}
+                              <button class="mini-row-btn" onclick={() => openPreview(it)}>
+                                <img src={withUser(`/api/assets/${it.id}/thumbnail`)} alt={it.original_name} loading="lazy" />
+                                <div class="mini-row-info">
+                                  <div>{it.original_name} {#if it.is_live}[iOS LIVE]{/if}</div>
+                                  <div class="muted">[{it.state}] · {fmtBytes(it.size)}</div>
+                                </div>
+                              </button>
+                            {/each}
+                          </div>
+                        </td>
+                      </tr>
+                    {/if}
+                  {/each}
+                {/if}
               </tbody>
             </table>
           </div>
-        {/if}
 
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr><th>BATCH</th><th>ACTOR</th><th>CREATED</th><th>PROGRESS</th><th>VOLUME</th><th>STATUS</th><th style="text-align:right;">ACTION</th></tr>
-            </thead>
-            <tbody class="mono">
-              {#if (status.batches ?? []).length === 0}
-                <tr><td colspan="7" class="muted" style="text-align:center;padding:16px;">暂无历史批次记录</td></tr>
-              {:else}
-                {#each (status.batches ?? []) as b (b.batch_seq)}
-                  <tr>
-                    <td>#{b.batch_seq}</td>
-                    <td>{b.actor}</td>
-                    <td>{fmtTime(b.created_at)}</td>
-                    <td>{b.synced_count}/{b.total_count}</td>
-                    <td>{fmtBytes(b.total_bytes)}</td>
-                    <td><span class:green={b.status === 'COMMITTED'} class:peach={b.status === 'ACTIVE'} class:muted={b.status === 'REVERTED' || b.status === 'ROLLED_BACK'}>{b.status}</span></td>
-                    <td style="text-align:right;">
-                      <button class="btn-mini" onclick={() => inspectBatch(b.batch_seq)}>{inspectedSeq === b.batch_seq ? '收起明细' : '明细'}</button>
-                      {#if b.synced_count > 0 && (b.status === 'COMMITTED' || b.status === 'ACTIVE')}
-                        <button
-                          class="btn-mini"
-                          class:armed={confirmKey === `rev-${b.batch_seq}`}
-                          disabled={busy}
-                          onclick={() => armConfirm(`rev-${b.batch_seq}`, () => act(`/api/batches/${b.batch_seq}/revert`, `已撤回 Batch #${b.batch_seq}`))}
-                        >
-                          {confirmKey === `rev-${b.batch_seq}` ? '确认撤回?' : '撤回标签'}
-                        </button>
-                      {/if}
-                    </td>
-                  </tr>
-                  {#if inspectedSeq === b.batch_seq}
-                    <tr>
-                      <td colspan="7" style="background:var(--well);padding:10px 12px;">
-                        <div class="muted" style="margin-bottom:8px;">Batch #{b.batch_seq} 资产明细（点击任意项预览或跳转 Immich）：</div>
-                        <div class="mini-grid">
-                          {#each inspectedItems.slice(0, 60) as it (it.row_id)}
-                            <button class="mini-row-btn" onclick={() => openPreview(it)}>
-                              <img src={withUser(`/api/assets/${it.id}/thumbnail`)} alt={it.original_name} loading="lazy" />
-                              <div class="mini-row-info">
-                                <div>{it.original_name} {#if it.is_live}[LIVE]{/if}</div>
-                                <div class="muted">[{it.state}] · {fmtBytes(it.size)}</div>
-                              </div>
-                            </button>
-                          {/each}
-                        </div>
-                      </td>
-                    </tr>
-                  {/if}
-                {/each}
-              {/if}
-            </tbody>
-          </table>
-        </div>
+          {#if histTotalPages > 1}
+            <div class="pager mono" style="justify-content:flex-end;margin-top:10px;">
+              <button class="btn-mini" disabled={batchHistPage === 0} onclick={() => batchHistPage--}>上一页</button>
+              <span>{batchHistPage + 1} / {histTotalPages}</span>
+              <button class="btn-mini" disabled={batchHistPage + 1 >= histTotalPages} onclick={() => batchHistPage++}>下一页</button>
+            </div>
+          {/if}
+        {/if}
       </section>
     {/if}
   </div>
@@ -1421,7 +1507,7 @@
         <div class="modal-head">
           <div class="mono" style="font-weight:700;">
             {previewItem.original_name}
-            {#if previewItem.is_live}<span class="mini-tag live-pill">LIVE</span>{/if}
+            {#if previewItem.is_live}<span class="mini-tag live-pill">iOS LIVE</span>{/if}
             {#if previewItem.visibility === 'locked'}<span class="mini-tag lock-pill">LOCKED</span>{/if}
           </div>
           <button class="btn-mini" onclick={() => (previewItem = null)}>关闭</button>
@@ -1439,7 +1525,7 @@
         <div class="modal-meta mono">
           <div><b>状态:</b> {previewItem.state} (Batch #{previewItem.batch_seq}) · <b>可见性:</b> {previewItem.visibility} · <b>大小:</b> {fmtBytes(previewItem.size)}</div>
           {#if previewItem.live_video_id}
-            <div><b>iOS实况伴生视频 ID:</b> {previewItem.live_video_id}</div>
+            <div><b>iOS 实况伴生 MOV ID:</b> {previewItem.live_video_id}</div>
           {/if}
           <div><b>时间线:</b> 入队 {fmtTime(previewItem.queued_at)} / 拉取 {fmtTime(previewItem.pulled_at)} / 释放 {fmtTime(previewItem.freed_at)} / 归档 {fmtTime(previewItem.synced_at)}</div>
           {#if previewDetail}
@@ -1590,7 +1676,7 @@
   .member-sub { font-size: 11px; color: var(--muted); }
 
   .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 14px; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.03); }
-  .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+  .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(235px, 1fr)); gap: 12px; }
   .kpi-grid > .panel:nth-child(1) { border-top: 3px solid var(--mauve); }
   .kpi-grid > .panel:nth-child(2) { border-top: 3px solid var(--green); }
   .kpi-grid > .panel:nth-child(3) { border-top: 3px solid var(--peach); }
@@ -1603,10 +1689,11 @@
   .peach-pill { color: var(--peach); border-color: rgba(254, 100, 11, 0.35); }
   .sky-pill { color: var(--sky); border-color: rgba(4, 165, 229, 0.35); }
 
-  .donut-row { display: flex; align-items: center; gap: 12px; }
-  .donut-svg { width: 52px; height: 52px; flex-shrink: 0; }
+  .donut-row { display: flex; align-items: center; gap: 12px; margin-top: 2px; }
+  .donut-svg { width: 54px; height: 54px; flex-shrink: 0; }
+  .dual-metrics { display: flex; flex-direction: column; gap: 5px; font-size: 12px; }
+  .dual-line { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
   .kpi-val { font-size: 26px; font-weight: 800; line-height: 1.1; margin: 2px 0 6px; font-variant-numeric: tabular-nums; }
-  .kpi-sub { font-size: 11px; color: var(--muted); }
   .kpi-foot { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 11px; color: var(--muted); }
   .micro-pill { padding: 1px 6px; border-radius: 4px; font-size: 10px; font-weight: 700; }
   .skip-pill { background: rgba(234, 118, 203, 0.16); color: var(--pink); }
@@ -1626,6 +1713,7 @@
   .peach-bg { background: var(--peach); }
   .sky-bg { background: var(--sky); }
   .lavender-bg { background: var(--lavender); }
+  .mauve-bg { background: var(--mauve); }
   .pink-bg { background: var(--pink); }
   .dot { display: inline-block; width: 8px; height: 8px; border-radius: 2px; }
 
@@ -1707,6 +1795,7 @@
   .thumb { position: relative; aspect-ratio: 1; background: var(--well); border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
   .thumb.pulled { border-color: var(--peach); }
   .thumb.freed { border-color: var(--green); }
+  .thumb.selected { outline: 3px solid var(--mauve); outline-offset: -3px; }
   .thumb-open { width: 100%; height: 100%; padding: 0; border: 0; background: transparent; display: block; }
   .thumb-open img { width: 100%; height: 100%; object-fit: cover; display: block; }
   .badge-tl { position: absolute; top: 4px; left: 4px; padding: 1px 5px; border-radius: 3px; font-size: 9px; font-weight: 800; pointer-events: none; }
@@ -1717,6 +1806,7 @@
   .badge-tl.live-pill { background: rgba(198, 160, 246, 0.9); color: #181926; }
   .badge-tl.lock-pill { background: rgba(237, 135, 150, 0.9); color: #181926; }
 
+  .check-box { position: absolute; top: 5px; right: 5px; width: 18px; height: 18px; border-radius: 4px; background: rgba(24, 25, 38, 0.85); border: 2px solid var(--mauve); color: var(--mauve); display: flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 900; pointer-events: none; }
   .skip-btn { position: absolute; top: 4px; right: 4px; padding: 2px 6px; font-size: 10px; background: rgba(24, 25, 38, 0.85); color: #cad3f5; border: 1px solid #494d64; opacity: 0; transition: opacity 0.15s; }
   .thumb:hover .skip-btn { opacity: 1; }
   .thumb-meta { position: absolute; inset: auto 0 0 0; padding: 3px 6px; font-size: 10px; background: rgba(24, 25, 38, 0.82); color: #cad3f5; display: flex; justify-content: space-between; pointer-events: none; }
@@ -1729,7 +1819,8 @@
   .mini-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
   .state-badge { background: rgba(245, 189, 230, 0.16); color: var(--pink); padding: 2px 7px; border-radius: 4px; font-size: 11px; font-weight: 700; }
 
-  .mini-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 6px; max-height: 260px; overflow-y: auto; }
+  .inspect-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; flex-wrap: wrap; gap: 6px; }
+  .mini-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 6px; }
   .mini-row-btn { display: flex; align-items: center; gap: 8px; padding: 4px 6px; background: var(--panel); text-align: left; }
   .mini-row-btn img { width: 34px; height: 34px; object-fit: cover; border-radius: 4px; flex-shrink: 0; }
   .mini-row-info { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 11px; }
@@ -1742,6 +1833,4 @@
   .modal-meta { font-size: 11px; display: flex; flex-direction: column; gap: 4px; background: var(--well); padding: 10px; border-radius: 6px; border: 1px solid var(--border); }
   .path-line { word-break: break-all; color: var(--muted); }
   .modal-foot { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
-  .thumb.selected { outline: 3px solid var(--mauve); outline-offset: -3px; }
-  .check-box { position: absolute; top: 5px; right: 5px; width: 18px; height: 18px; border-radius: 4px; background: rgba(24, 25, 38, 0.85); border: 2px solid var(--mauve); color: var(--mauve); display: flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 900; pointer-events: none; }
 </style>
