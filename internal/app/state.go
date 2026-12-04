@@ -33,14 +33,14 @@ const (
 
 const (
 	statsCacheTTL         = 5 * time.Minute
-	maxPixelResidentBytes = int64(85) * 1024 * 1024 * 1024 // 128GB 手机最大安全驻留水位 85 GiB
+	maxPixelResidentBytes = int64(85) * 1024 * 1024 * 1024
 )
 
 type RelayLimits struct {
-	Mode          string `json:"mode"` // size | count | both
+	Mode          string `json:"mode"`
 	MaxBatchGB    int64  `json:"max_batch_gb"`
 	MaxBatchCount int    `json:"max_batch_count"`
-	LivePhotoMode string `json:"live_photo_mode"` // skip_live | still_only | pair
+	LivePhotoMode string `json:"live_photo_mode"`
 	IncludeLocked bool   `json:"include_locked"`
 }
 
@@ -539,7 +539,6 @@ func (m *RelayManager) loadActiveBatchesLocked() ([]BatchLease, error) {
 		return nil, err
 	}
 
-	// 注意 SetMaxOpenConns(1)：必须在关闭 rows 后再依次查询子明细，防止连接死锁
 	for i := range headers {
 		items, err := m.queryBatchItemsLocked(headers[i].BatchSeq)
 		if err != nil {
@@ -720,7 +719,6 @@ func (m *RelayManager) NextBatch(ctx context.Context, actor string) (*BatchLease
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	// 护栏 1：若还有尚未拉取完成的 QUEUED 项，先拉完再锁下一批
 	var queuedLeft int
 	if err := m.db.QueryRow(`
 		SELECT COUNT(*) FROM batch_items i
@@ -732,7 +730,6 @@ func (m *RelayManager) NextBatch(ctx context.Context, actor string) (*BatchLease
 		return nil, fmt.Errorf("当前仍有 %d 项处于待拉取(QUEUED)状态，请先用 RoundSync 拉取后再锁下一批", queuedLeft)
 	}
 
-	// 护栏 2：检查跨活跃批次驻留在手机上的总字节数（防止塞爆 128GB 手机）
 	var residentBytes int64
 	if err := m.db.QueryRow(`
 		SELECT COALESCE(SUM(i.size_bytes), 0) FROM batch_items i
@@ -929,7 +926,6 @@ done:
 	return &BatchLease{BatchSeq: seq, Status: "ACTIVE", Actor: actor, CreatedAt: ts, Items: loaded}, nil
 }
 
-// CommitBatch batchSeq==0 时跨所有活跃批次提交 FREED_ON_PIXEL；指定 batchSeq>0 时提交该特定批次
 func (m *RelayManager) CommitBatch(ctx context.Context, batchSeq int64, onlyFreed bool, actor string) (int, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1020,7 +1016,6 @@ func (m *RelayManager) CommitBatch(ctx context.Context, batchSeq int64, onlyFree
 	return len(targets), nil
 }
 
-// CommitSelected 仅提交用户手动挑选的特定 assetIDs，其余资产继续留在原活跃批次中
 func (m *RelayManager) CommitSelected(ctx context.Context, assetIDs []string, actor string) (int, error) {
 	if len(assetIDs) == 0 {
 		return 0, nil
@@ -1114,68 +1109,6 @@ func (m *RelayManager) CommitSelected(ctx context.Context, assetIDs []string, ac
 
 	m.invalidateCacheLocked()
 	return len(targets), nil
-}
-
-// SkipBatchAssets 批量将挑选的资产永久跳过 (gphotos-skip)
-func (m *RelayManager) SkipBatchAssets(ctx context.Context, assetIDs []string, actor string) (int, error) {
-	if len(assetIDs) == 0 {
-		return 0, nil
-	}
-	want := make(map[string]bool, len(assetIDs))
-	for _, id := range assetIDs {
-		if id != "" {
-			want[id] = true
-		}
-	}
-
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	batches, err := m.loadActiveBatchesLocked()
-	if err != nil || len(batches) == 0 {
-		return 0, err
-	}
-
-	var targetIDs []string
-	touchedSeqs := make(map[int64]struct{})
-	remainBySeq := make(map[int64]int)
-
-	for _, b := range batches {
-		for _, it := range b.Items {
-			if it.State != StateQueued && it.State != StatePulled && it.State != StateFreedOnPixel {
-				continue
-			}
-			if want[it.ID] {
-				targetIDs = append(targetIDs, it.ID)
-				touchedSeqs[b.BatchSeq] = struct{}{}
-			} else {
-				remainBySeq[b.BatchSeq]++
-			}
-		}
-	}
-
-	if len(targetIDs) == 0 {
-		return 0, nil
-	}
-
-	if err := m.immich.TagAssets(ctx, m.skipTag.ID, targetIDs); err != nil {
-		return 0, err
-	}
-	_ = m.immich.UntagAssets(ctx, m.queuedTag.ID, targetIDs)
-
-	ts := nowStr()
-	for seq := range touchedSeqs {
-		for _, id := range targetIDs {
-			_, _ = m.db.Exec(`UPDATE batch_items SET state = ? WHERE user_slug = ? AND batch_seq = ? AND asset_id = ?`, StateSkipped, m.slug, seq, id)
-		}
-		if remainBySeq[seq] == 0 {
-			_, _ = m.db.Exec(`UPDATE batches SET status = 'COMMITTED', committed_at = ? WHERE seq = ?`, ts, seq)
-		}
-		insertAudit(m.db, m.slug, "ASSET_BATCH_SKIPPED", actor, seq, "", fmt.Sprintf("skipped %d items", len(targetIDs)))
-	}
-
-	m.invalidateCacheLocked()
-	return len(targetIDs), nil
 }
 
 func (m *RelayManager) RollbackBatch(ctx context.Context, batchSeq int64, actor string) (int, error) {
@@ -1277,7 +1210,6 @@ func (m *RelayManager) RevertBatch(ctx context.Context, batchSeq int64, actor st
 	return len(syncedIDs), nil
 }
 
-// PurgeBatch 仅允许清理已作废 (ROLLED_BACK / REVERTED) 且无任何活跃或已同步记录的测试/空壳批次
 func (m *RelayManager) PurgeBatch(batchSeq int64, actor string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1352,6 +1284,67 @@ func (m *RelayManager) SkipAsset(ctx context.Context, assetID, actor string) err
 	return nil
 }
 
+func (m *RelayManager) SkipBatchAssets(ctx context.Context, assetIDs []string, actor string) (int, error) {
+	if len(assetIDs) == 0 {
+		return 0, nil
+	}
+	want := make(map[string]bool, len(assetIDs))
+	for _, id := range assetIDs {
+		if id != "" {
+			want[id] = true
+		}
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	batches, err := m.loadActiveBatchesLocked()
+	if err != nil || len(batches) == 0 {
+		return 0, err
+	}
+
+	var targetIDs []string
+	touchedSeqs := make(map[int64]struct{})
+	remainBySeq := make(map[int64]int)
+
+	for _, b := range batches {
+		for _, it := range b.Items {
+			if it.State != StateQueued && it.State != StatePulled && it.State != StateFreedOnPixel {
+				continue
+			}
+			if want[it.ID] {
+				targetIDs = append(targetIDs, it.ID)
+				touchedSeqs[b.BatchSeq] = struct{}{}
+			} else {
+				remainBySeq[b.BatchSeq]++
+			}
+		}
+	}
+
+	if len(targetIDs) == 0 {
+		return 0, nil
+	}
+
+	if err := m.immich.TagAssets(ctx, m.skipTag.ID, targetIDs); err != nil {
+		return 0, err
+	}
+	_ = m.immich.UntagAssets(ctx, m.queuedTag.ID, targetIDs)
+
+	ts := nowStr()
+	for seq := range touchedSeqs {
+		for _, id := range targetIDs {
+			_, _ = m.db.Exec(`UPDATE batch_items SET state = ? WHERE user_slug = ? AND batch_seq = ? AND asset_id = ?`, StateSkipped, m.slug, seq, id)
+		}
+		if remainBySeq[seq] == 0 {
+			_, _ = m.db.Exec(`UPDATE batches SET status = 'COMMITTED', committed_at = ? WHERE seq = ?`, ts, seq)
+		}
+		insertAudit(m.db, m.slug, "ASSET_BATCH_SKIPPED", actor, seq, "", fmt.Sprintf("skipped %d items", len(targetIDs)))
+	}
+
+	m.invalidateCacheLocked()
+	return len(targetIDs), nil
+}
+
 func (m *RelayManager) UnskipAsset(ctx context.Context, assetID, actor string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1365,7 +1358,6 @@ func (m *RelayManager) UnskipAsset(ctx context.Context, assetID, actor string) e
 	return nil
 }
 
-// WebDAV 统一池：返回所有 ACTIVE 批次里的 QUEUED 和 PULLED 资产
 func (m *RelayManager) ListActiveDAVItems() []RelayItem {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -1489,7 +1481,7 @@ func (m *RelayManager) UpdateAutopilot(cfg AutopilotConfig) error {
 		return err
 	}
 	m.autopilot = cfg
-	slog.Info("更新巡航策略", "user", m.slug, "enabled", cfg.Enabled, "every_m", cfg.IntervalMinutes)
+	slog.Info("更新巡航策略", "user", m.slug, "enabled", cfg.Enabled, "every_m", cfg.IntervalMinutes, "window", fmt.Sprintf("%02d-%02d", cfg.WindowStartHour, cfg.WindowEndHour))
 	return nil
 }
 
@@ -1526,7 +1518,6 @@ func (m *RelayManager) RunAutopilotCycle(ctx context.Context, force bool) (strin
 	}
 
 	if ap.AutoNextBatch {
-		// 无人值守巡航保持保守：仅在无任何活跃批次时才自动锁定下一批
 		m.mu.RLock()
 		actives, _ := m.loadActiveBatchesLocked()
 		m.mu.RUnlock()

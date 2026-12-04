@@ -46,7 +46,6 @@ func (a *Application) Run(ctx context.Context) error {
 		return ordered[0]
 	}
 
-	// 每分钟：流量桶落盘 + 自动巡航调度
 	go func() {
 		ticker := time.NewTicker(time.Minute)
 		defer ticker.Stop()
@@ -74,7 +73,6 @@ func (a *Application) Run(ctx context.Context) error {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
 
-	// 标准 Prometheus OpenMetrics 端点 (受控开关，仅读内存缓存)
 	mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, r *http.Request) {
 		if !metricsEnabled.Load() {
 			http.NotFound(w, r)
@@ -179,6 +177,23 @@ func (a *Application) Run(ctx context.Context) error {
 
 	mux.HandleFunc("POST /api/batch/commit", func(w http.ResponseWriter, r *http.Request) {
 		m := resolveMgr(r)
+		var body struct {
+			AssetIDs []string `json:"asset_ids"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		if len(body.AssetIDs) > 0 {
+			count, err := m.CommitSelected(r.Context(), body.AssetIDs, "manual")
+			if err != nil {
+				writeErr(w, http.StatusBadGateway, err)
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]int{"committed": count})
+			return
+		}
+
 		onlyFreed := r.URL.Query().Get("mode") == "freed"
 		var seq int64
 		if s := r.URL.Query().Get("seq"); s != "" {
@@ -190,6 +205,23 @@ func (a *Application) Run(ctx context.Context) error {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]int{"committed": count})
+	})
+
+	mux.HandleFunc("POST /api/batch/skip", func(w http.ResponseWriter, r *http.Request) {
+		m := resolveMgr(r)
+		var body struct {
+			AssetIDs []string `json:"asset_ids"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&body); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		count, err := m.SkipBatchAssets(r.Context(), body.AssetIDs, "manual")
+		if err != nil {
+			writeErr(w, http.StatusBadGateway, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]int{"skipped": count})
 	})
 
 	mux.HandleFunc("POST /api/batch/rollback", func(w http.ResponseWriter, r *http.Request) {
@@ -345,6 +377,11 @@ func (a *Application) Run(ctx context.Context) error {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]string{"result": res})
+	})
+
+	// 兜底 JSON 404，防止未匹配 /api/ 落入静态托管返回 HTML
+	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
+		writeErr(w, http.StatusNotFound, errors.New("API route not found: "+r.Method+" "+r.URL.Path))
 	})
 
 	davPrefix := a.cfg.WebDAV.Prefix

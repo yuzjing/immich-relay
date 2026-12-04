@@ -620,7 +620,7 @@
     notice = '';
     try {
       const res = await fetch(withUser(path), {
-        method: 'method',
+        method,
         headers: body ? { 'Content-Type': 'application/json' } : undefined,
         body: body ? JSON.stringify(body) : undefined
       });
