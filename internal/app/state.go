@@ -67,6 +67,7 @@ type BatchLease struct {
 	BatchSeq  int64       `json:"batch_seq"`
 	Status    string      `json:"status"`
 	Actor     string      `json:"actor"`
+	Policy    string      `json:"policy"`
 	CreatedAt string      `json:"created_at"`
 	Items     []RelayItem `json:"items"`
 }
@@ -75,6 +76,7 @@ type BatchSummary struct {
 	BatchSeq    int64  `json:"batch_seq"`
 	Status      string `json:"status"`
 	Actor       string `json:"actor"`
+	Policy      string `json:"policy"`
 	CreatedAt   string `json:"created_at"`
 	CommittedAt string `json:"committed_at"`
 	TotalCount  int    `json:"total_count"`
@@ -521,14 +523,14 @@ func (m *RelayManager) UpdateLimits(in RelayLimits) error {
 }
 
 func (m *RelayManager) loadActiveBatchesLocked() ([]BatchLease, error) {
-	rows, err := m.db.Query(`SELECT seq, status, actor, created_at FROM batches WHERE user_slug = ? AND status = 'ACTIVE' ORDER BY seq ASC`, m.slug)
+	rows, err := m.db.Query(`SELECT seq, status, actor, policy, created_at FROM batches WHERE user_slug = ? AND status = 'ACTIVE' ORDER BY seq ASC`, m.slug)
 	if err != nil {
 		return nil, err
 	}
 	headers := make([]BatchLease, 0)
 	for rows.Next() {
 		var b BatchLease
-		if err := rows.Scan(&b.BatchSeq, &b.Status, &b.Actor, &b.CreatedAt); err != nil {
+		if err := rows.Scan(&b.BatchSeq, &b.Status, &b.Actor, &b.Policy, &b.CreatedAt); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -580,7 +582,7 @@ func (m *RelayManager) queryBatchItemsLocked(batchSeq int64) ([]RelayItem, error
 
 func (m *RelayManager) loadBatchSummariesLocked(limit int) ([]BatchSummary, error) {
 	rows, err := m.db.Query(`
-		SELECT b.seq, b.status, b.actor, b.created_at, b.committed_at,
+		SELECT b.seq, b.status, b.actor, b.policy, b.created_at, b.committed_at,
 		       COUNT(i.row_id),
 		       COALESCE(SUM(CASE WHEN i.state = 'SYNCED' THEN 1 ELSE 0 END), 0),
 		       COALESCE(SUM(i.size_bytes), 0)
@@ -597,7 +599,7 @@ func (m *RelayManager) loadBatchSummariesLocked(limit int) ([]BatchSummary, erro
 	out := make([]BatchSummary, 0)
 	for rows.Next() {
 		var s BatchSummary
-		if err := rows.Scan(&s.BatchSeq, &s.Status, &s.Actor, &s.CreatedAt, &s.CommittedAt, &s.TotalCount, &s.SyncedCount, &s.TotalBytes); err != nil {
+		if err := rows.Scan(&s.BatchSeq, &s.Status, &s.Actor, &s.Policy, &s.CreatedAt, &s.CommittedAt, &s.TotalCount, &s.SyncedCount, &s.TotalBytes); err != nil {
 			return nil, err
 		}
 		out = append(out, s)
@@ -713,6 +715,30 @@ func (m *RelayManager) TraceAssets(query, stateFilter string, limit int) ([]Rela
 		items = append(items, it)
 	}
 	return items, rows.Err()
+}
+
+func formatPolicySummary(lim RelayLimits) string {
+	var limPart string
+	switch lim.Mode {
+	case "size":
+		limPart = fmt.Sprintf("按容量 %d GiB", lim.MaxBatchGB)
+	case "count":
+		limPart = fmt.Sprintf("按数量 %d 项", lim.MaxBatchCount)
+	default:
+		limPart = fmt.Sprintf("双限 %d GiB/%d 项", lim.MaxBatchGB, lim.MaxBatchCount)
+	}
+	liveLabel := "仅主图"
+	switch lim.LivePhotoMode {
+	case "skip_live":
+		liveLabel = "跳过"
+	case "pair":
+		liveLabel = "双传"
+	}
+	lockLabel := "跳过"
+	if lim.IncludeLocked {
+		lockLabel = "包含"
+	}
+	return fmt.Sprintf("%s · iOS实况=%s · 锁定箱=%s", limPart, liveLabel, lockLabel)
 }
 
 func (m *RelayManager) NextBatch(ctx context.Context, actor string) (*BatchLease, error) {
@@ -875,12 +901,13 @@ done:
 		return nil, fmt.Errorf("打标 gphotos-queued 失败: %w", err)
 	}
 
+	policyText := formatPolicySummary(m.limits)
 	ts := nowStr()
 	tx, err := m.db.Begin()
 	if err != nil {
 		return nil, err
 	}
-	res, err := tx.Exec(`INSERT INTO batches(user_slug, status, actor, created_at) VALUES(?, 'ACTIVE', ?, ?)`, m.slug, actor, ts)
+	res, err := tx.Exec(`INSERT INTO batches(user_slug, status, actor, policy, created_at) VALUES(?, 'ACTIVE', ?, ?, ?)`, m.slug, actor, policyText, ts)
 	if err != nil {
 		_ = tx.Rollback()
 		return nil, err
@@ -916,14 +943,14 @@ done:
 		return nil, err
 	}
 
-	insertAudit(m.db, m.slug, "BATCH_CREATED", actor, seq, "", fmt.Sprintf("%d items, %d bytes (mode=%s, live=%s)", len(items), totalBytes, mode, liveMode))
+	insertAudit(m.db, m.slug, "BATCH_CREATED", actor, seq, "", fmt.Sprintf("%d items, %d bytes (%s)", len(items), totalBytes, policyText))
 	m.invalidateCacheLocked()
 
 	loaded, err := m.queryBatchItemsLocked(seq)
 	if err != nil {
 		return nil, err
 	}
-	return &BatchLease{BatchSeq: seq, Status: "ACTIVE", Actor: actor, CreatedAt: ts, Items: loaded}, nil
+	return &BatchLease{BatchSeq: seq, Status: "ACTIVE", Actor: actor, Policy: policyText, CreatedAt: ts, Items: loaded}, nil
 }
 
 func (m *RelayManager) CommitBatch(ctx context.Context, batchSeq int64, onlyFreed bool, actor string) (int, error) {

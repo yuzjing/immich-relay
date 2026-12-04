@@ -16,6 +16,7 @@ CREATE TABLE IF NOT EXISTS batches (
 	user_slug    TEXT NOT NULL DEFAULT 'default',
 	status       TEXT NOT NULL,
 	actor        TEXT NOT NULL,
+	policy       TEXT NOT NULL DEFAULT '',
 	created_at   TEXT NOT NULL,
 	committed_at TEXT NOT NULL DEFAULT ''
 );
@@ -95,6 +96,10 @@ func openRelayDB(dbPath string) (*sql.DB, error) {
 			db.Close()
 			return nil, err
 		}
+	}
+	if err := ensureColumn(db, "batches", "policy", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		db.Close()
+		return nil, err
 	}
 	for _, col := range [][2]string{
 		{"visibility", "TEXT NOT NULL DEFAULT 'timeline'"},

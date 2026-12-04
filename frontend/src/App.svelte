@@ -82,6 +82,7 @@
     batch_seq: number;
     status: string;
     actor: string;
+    policy: string;
     created_at: string;
     items: RelayItem[];
   }
@@ -90,6 +91,7 @@
     batch_seq: number;
     status: string;
     actor: string;
+    policy: string;
     created_at: string;
     committed_at: string;
     total_count: number;
@@ -197,7 +199,6 @@
   let batchPage = $state(0);
   const PAGE_SIZE = 40;
 
-  // 多选状态
   let selectMode = $state(false);
   let selectedIDs = $state<string[]>([]);
   const selectedSet = $derived(new Set(selectedIDs));
@@ -219,7 +220,6 @@
     last_result: ''
   });
 
-  // 追溯与审计折叠/翻页状态
   let auditExpanded = $state(true);
   let batchHistPage = $state(0);
   const HIST_PAGE_SIZE = 6;
@@ -240,6 +240,10 @@
 
   const userParam = $derived(currentUserSlug ? `user=${encodeURIComponent(currentUserSlug)}` : '');
   const activeBatches = $derived(status?.active_batches ?? []);
+
+  const selectedBatchObj = $derived(
+    selectedActiveSeq > 0 ? activeBatches.find((b) => b.batch_seq === selectedActiveSeq) ?? null : null
+  );
 
   const allActiveItems = $derived.by(() => {
     const out: RelayItem[] = [];
@@ -302,7 +306,6 @@
   const totalPages = $derived(Math.max(1, Math.ceil(filteredBatchItems.length / PAGE_SIZE)));
   const pagedItems = $derived(filteredBatchItems.slice(batchPage * PAGE_SIZE, (batchPage + 1) * PAGE_SIZE));
 
-  // 审计分页
   const histBatches = $derived(status?.batches ?? []);
   const histTotalPages = $derived(Math.max(1, Math.ceil(histBatches.length / HIST_PAGE_SIZE)));
   const pagedHistBatches = $derived(
@@ -313,7 +316,6 @@
     inspectedItems.slice(inspectPage * INSPECT_PAGE_SIZE, (inspectPage + 1) * INSPECT_PAGE_SIZE)
   );
 
-  // 同心双环：外环按数量，内环按体积
   const coverageStats = $derived.by(() => {
     const s = status?.synced_count ?? 0;
     const q = status?.queued_count ?? 0;
@@ -785,7 +787,7 @@
         </div>
       {/if}
 
-      <!-- 1. 四维全对齐 KPI 卡片（重做双环同心 COVERAGE） -->
+      <!-- 1. 四维全对齐 KPI 卡片 (同心双环 COVERAGE) -->
       <section class="kpi-grid">
         <div class="panel kpi">
           <div class="kpi-top">
@@ -794,7 +796,6 @@
           </div>
           <div class="donut-row">
             <svg viewBox="0 0 42 42" class="donut-svg">
-              <!-- 外环：按数量分布 -->
               <circle cx="21" cy="21" r="16.5" pathLength="100" fill="transparent" stroke="var(--well)" stroke-width="3.8" />
               {#each coverageStats.segs as seg}
                 {#if seg.len > 0}
@@ -811,7 +812,6 @@
                   />
                 {/if}
               {/each}
-              <!-- 内环：按体积已上云 -->
               <circle cx="21" cy="21" r="11" pathLength="100" fill="transparent" stroke="var(--well)" stroke-width="3.2" />
               <circle
                 cx="21"
@@ -1091,6 +1091,15 @@
           </div>
         </div>
 
+        <div class="policy-hint mono muted">
+          下次锁定生效策略：
+          {#if status.limit_mode === 'size'}按容量 {status.max_batch_gb} GiB
+          {:else if status.limit_mode === 'count'}按数量 {status.max_batch_count} 项
+          {:else}双限 {status.max_batch_gb} GiB/{status.max_batch_count} 项{/if}
+          · iOS实况={status.live_photo_mode === 'skip_live' ? '跳过' : status.live_photo_mode === 'still_only' ? '仅主图' : '双传'}
+          · 锁定箱={status.include_locked ? '包含' : '跳过'}
+        </div>
+
         {#if activeBatches.length > 0}
           <div class="active-batch-strip">
             <div class="win-tabs">
@@ -1119,14 +1128,11 @@
                 IDLE · 当前无活跃队列
               {/if}
             </div>
-            <div class="muted mono" style="font-size:11px;margin-top:3px;">
-              生效策略:
-              {#if status.limit_mode === 'size'}按容量 {status.max_batch_gb} GiB
-              {:else if status.limit_mode === 'count'}按数量 {status.max_batch_count} 项
-              {:else}双限 {status.max_batch_gb} GiB/{status.max_batch_count} 项{/if}
-              · iOS实况={status.live_photo_mode === 'skip_live' ? '跳过' : status.live_photo_mode === 'still_only' ? '仅主图' : '双传'}
-              · 锁定箱={status.include_locked ? '包含' : '跳过'}
-            </div>
+            {#if selectedBatchObj}
+              <div class="muted mono" style="font-size:11px;margin-top:3px;">
+                创建于 {fmtTime(selectedBatchObj.created_at)}{selectedBatchObj.policy ? ` · 当时策略: ${selectedBatchObj.policy}` : ''}
+              </div>
+            {/if}
           </div>
 
           <div class="actions">
@@ -1356,7 +1362,7 @@
         </div>
       </section>
 
-      <!-- 5. 全链路资产追溯 & 审计 (支持折叠 + 双层翻页) -->
+      <!-- 5. 全链路资产追溯 & 审计 (折叠 + 双层翻页 + 作废清理) -->
       <section class="panel">
         <div class="panel-header">
           <div class="ap-title-row">
@@ -1440,7 +1446,10 @@
                     <tr>
                       <td>#{b.batch_seq}</td>
                       <td>{b.actor}</td>
-                      <td>{fmtTime(b.created_at)}</td>
+                      <td>
+                        <div>{fmtTime(b.created_at)}</div>
+                        {#if b.policy}<div class="muted" style="font-size:10px;">{b.policy}</div>{/if}
+                      </td>
                       <td>{b.synced_count}/{b.total_count}</td>
                       <td>{fmtBytes(b.total_bytes)}</td>
                       <td><span class:green={b.status === 'COMMITTED'} class:peach={b.status === 'ACTIVE'} class:muted={b.status === 'REVERTED' || b.status === 'ROLLED_BACK'}>{b.status}</span></td>
@@ -1456,7 +1465,6 @@
                             {confirmKey === `rev-${b.batch_seq}` ? '确认撤回?' : '撤回标签'}
                           </button>
                         {/if}
-
                         {#if (b.status === 'ROLLED_BACK' || b.status === 'REVERTED') && b.synced_count === 0}
                           <button
                             class="btn-mini btn-danger"
@@ -1670,6 +1678,7 @@
   .user-tabs button:hover, .theme-group button:hover, .win-tabs button:hover { opacity: 1; }
   .user-tabs button.active, .theme-group button.active, .win-tabs button.active { background: var(--mauve); color: var(--on-accent); opacity: 1; font-weight: 800; box-shadow: 0 1px 4px rgba(0, 0, 0, 0.25); }
 
+  .policy-hint { font-size: 11px; text-align: right; margin: -4px 0 8px; }
   .active-batch-strip { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 8px; flex-wrap: wrap; }
   .win-bar { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px; flex-wrap: wrap; }
   .custom-win { display: flex; align-items: center; gap: 4px; font-size: 11px; color: var(--muted); }
