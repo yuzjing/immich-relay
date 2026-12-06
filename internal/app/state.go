@@ -45,8 +45,9 @@ type RelayLimits struct {
 	MaxBatchCount    int    `json:"max_batch_count"`
 	LivePhotoMode    string `json:"live_photo_mode"`
 	IncludeLocked    bool   `json:"include_locked"`
+	ExtFilterEnabled bool   `json:"ext_filter_enabled"`
 	BlockedExts      string `json:"blocked_exts"`
-	ExtAction        string `json:"ext_action"` // skip | mark_unsupported
+	ExtAction        string `json:"ext_action"`
 	RemuxEnabled     bool   `json:"remux_enabled"`
 	TranscodeEnabled bool   `json:"transcode_enabled"`
 }
@@ -174,6 +175,7 @@ type StatusSnapshot struct {
 	MaxBatchCount      int               `json:"max_batch_count"`
 	LivePhotoMode      string            `json:"live_photo_mode"`
 	IncludeLocked      bool              `json:"include_locked"`
+	ExtFilterEnabled   bool              `json:"ext_filter_enabled"`
 	BlockedExts        string            `json:"blocked_exts"`
 	ExtAction          string            `json:"ext_action"`
 	RemuxEnabled       bool              `json:"remux_enabled"`
@@ -483,7 +485,6 @@ func (m *RelayManager) Status(ctx context.Context, forceRefresh bool, window str
 		})
 	}
 
-	// 聚合全局（已同步+队列+待同步）扩展名分布与体积直方图
 	extMap := make(map[string]plugin.ExtStat)
 	for _, src := range []map[string]plugin.ExtStat{c.synced.ByExt, c.queued.ByExt, c.pending.ByExt, c.unsupported.ByExt} {
 		for k, v := range src {
@@ -560,6 +561,7 @@ func (m *RelayManager) Status(ctx context.Context, forceRefresh bool, window str
 		MaxBatchCount:      m.limits.MaxBatchCount,
 		LivePhotoMode:      m.limits.LivePhotoMode,
 		IncludeLocked:      m.limits.IncludeLocked,
+		ExtFilterEnabled:   m.limits.ExtFilterEnabled,
 		BlockedExts:        m.limits.BlockedExts,
 		ExtAction:          m.limits.ExtAction,
 		RemuxEnabled:       m.limits.RemuxEnabled,
@@ -610,7 +612,7 @@ func (m *RelayManager) UpdateLimits(in RelayLimits) error {
 	}
 	m.limits = in
 	m.invalidateCacheLocked()
-	slog.Info("更新拉取策略", "user", m.slug, "mode", in.Mode, "gb", in.MaxBatchGB, "cnt", in.MaxBatchCount, "live", in.LivePhotoMode, "remux", in.RemuxEnabled, "transcode", in.TranscodeEnabled)
+	slog.Info("更新拉取策略", "user", m.slug, "mode", in.Mode, "gb", in.MaxBatchGB, "cnt", in.MaxBatchCount, "live", in.LivePhotoMode, "ext_filter", in.ExtFilterEnabled, "remux", in.RemuxEnabled, "transcode", in.TranscodeEnabled)
 	return nil
 }
 
@@ -773,7 +775,7 @@ func (m *RelayManager) TraceAssets(query, stateFilter, extFilter string, limit i
 		whereParts = append(whereParts, "state = ?")
 		args = append(args, stateFilter)
 	}
-	if ext := strings.TrimSpace(strings.ToLower(extFilter)); ext != "" && ext != "ALL" {
+	if ext := strings.TrimSpace(strings.ToLower(extFilter)); ext != "" && ext != "all" {
 		if !strings.HasPrefix(ext, ".") {
 			ext = "." + ext
 		}
@@ -788,7 +790,6 @@ func (m *RelayManager) TraceAssets(query, stateFilter, extFilter string, limit i
 
 	whereSQL := strings.Join(whereParts, " AND ")
 
-	// 全匹配真实统计（不受 limit 截断）
 	var res TraceResult
 	extMap := make(map[string]plugin.ExtStat)
 	sumRows, err := m.db.Query(`SELECT original_name, size_bytes FROM batch_items WHERE `+whereSQL, args...)
@@ -892,6 +893,8 @@ func formatPolicySummary(lim RelayLimits) string {
 		ffPart = "L1+L2转码"
 	} else if lim.RemuxEnabled {
 		ffPart = "L1换壳"
+	} else if lim.ExtFilterEnabled && lim.BlockedExts != "" {
+		ffPart = "拦截:" + lim.BlockedExts
 	}
 	return fmt.Sprintf("%s · iOS实况=%s · %s", limPart, liveLabel, ffPart)
 }
@@ -926,7 +929,10 @@ func (m *RelayManager) NextBatch(ctx context.Context, actor string) (*BatchLease
 	mode := m.limits.Mode
 	liveMode := m.limits.LivePhotoMode
 	incLocked := m.limits.IncludeLocked
-	blockedSet := parseBlockedExts(m.limits.BlockedExts)
+	var blockedSet map[string]bool
+	if m.limits.ExtFilterEnabled {
+		blockedSet = parseBlockedExts(m.limits.BlockedExts)
+	}
 	extAction := m.limits.ExtAction
 	toolsReady := m.tools != nil && m.tools.IsReady()
 	remuxOn := m.limits.RemuxEnabled
@@ -984,9 +990,9 @@ func (m *RelayManager) NextBatch(ctx context.Context, actor string) (*BatchLease
 
 			ext := strings.ToLower(filepath.Ext(a.OriginalFileName))
 			needsFFmpeg := toolsReady && !isLive && a.Type == "VIDEO" &&
-				(transcodeOn || (remuxOn && (blockedSet[ext] || (ext != ".mp4" && ext != ".m4v"))))
+				(transcodeOn || (remuxOn && ((blockedSet != nil && blockedSet[ext]) || (ext != ".mp4" && ext != ".m4v"))))
 
-			if !needsFFmpeg && !isLive && blockedSet[ext] {
+			if !needsFFmpeg && !isLive && blockedSet != nil && blockedSet[ext] {
 				if extAction == "mark_unsupported" {
 					autoUnsupportedIDs = append(autoUnsupportedIDs, a.ID)
 				}
@@ -1147,7 +1153,6 @@ done:
 	return &BatchLease{BatchSeq: seq, Status: "ACTIVE", Actor: actor, Policy: policyText, CreatedAt: ts, Items: loaded}, nil
 }
 
-// ProcessPreparingOne 后台异步探测并换壳/转码 1 个 PREPARING 资产
 func (m *RelayManager) ProcessPreparingOne(ctx context.Context) bool {
 	if m.tools == nil || !m.tools.IsReady() {
 		return false

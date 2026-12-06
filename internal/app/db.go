@@ -217,6 +217,7 @@ func loadRelayLimits(db *sql.DB, slug string, def config.RelayConfig) (RelayLimi
 		MaxBatchCount:    def.MaxBatchCount,
 		LivePhotoMode:    def.LivePhotoMode,
 		IncludeLocked:    def.IncludeLocked,
+		ExtFilterEnabled: def.ExtFilterEnabled,
 		BlockedExts:      def.BlockedExts,
 		ExtAction:        def.ExtAction,
 		RemuxEnabled:     def.RemuxEnabled,

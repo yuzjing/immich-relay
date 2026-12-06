@@ -44,8 +44,9 @@ type RelayConfig struct {
 	MaxBatchCount    int    `toml:"max_batch_count"`
 	LivePhotoMode    string `toml:"live_photo_mode"`
 	IncludeLocked    bool   `toml:"include_locked"`
+	ExtFilterEnabled bool   `toml:"ext_filter_enabled"`
 	BlockedExts      string `toml:"blocked_exts"`
-	ExtAction        string `toml:"ext_action"` // skip | mark_unsupported
+	ExtAction        string `toml:"ext_action"`
 	RemuxEnabled     bool   `toml:"remux_enabled"`
 	TranscodeEnabled bool   `toml:"transcode_enabled"`
 	SinceDate        string `toml:"since_date"`
@@ -99,7 +100,8 @@ func defaultConfig() Config {
 			MaxBatchCount:    5000,
 			LivePhotoMode:    "still_only",
 			IncludeLocked:    false,
-			BlockedExts:      ".mov,.mkv,.avi,.webm,.dng,.cr2,.nef,.arw,.raf,.avif,.tiff",
+			ExtFilterEnabled: false,
+			BlockedExts:      "",
 			ExtAction:        "skip",
 			RemuxEnabled:     false,
 			TranscodeEnabled: false,
@@ -180,6 +182,7 @@ func applyEnv(cfg *Config) {
 	setStr("APP_NAME", &cfg.App.Name)
 	setStr("APP_ENV", &cfg.App.Env)
 	setStr("DATA_DIR", &cfg.App.DataDir)
+	setStr("TOOLS_PROXY", &cfg.App.ToolsProxy)
 	setStr("LISTEN", &cfg.Server.Listen)
 	setStr("LOG_LEVEL", &cfg.Log.Level)
 	setStr("LOG_FORMAT", &cfg.Log.Format)
@@ -189,29 +192,31 @@ func applyEnv(cfg *Config) {
 	setStr("RELAY_QUEUED_TAG", &cfg.Relay.QueuedTag)
 	setStr("RELAY_SYNCED_TAG", &cfg.Relay.SyncedTag)
 	setStr("RELAY_SKIP_TAG", &cfg.Relay.SkipTag)
+	setStr("RELAY_UNSUPPORTED_TAG", &cfg.Relay.UnsupportedTag)
 	setStr("RELAY_LIMIT_MODE", &cfg.Relay.LimitMode)
 	setStr("RELAY_LIVE_PHOTO_MODE", &cfg.Relay.LivePhotoMode)
+	setStr("RELAY_BLOCKED_EXTS", &cfg.Relay.BlockedExts)
+	setStr("RELAY_EXT_ACTION", &cfg.Relay.ExtAction)
 	setStr("RELAY_SINCE_DATE", &cfg.Relay.SinceDate)
 	setStr("WEBDAV_PREFIX", &cfg.WebDAV.Prefix)
 	setStr("WEBDAV_USER", &cfg.WebDAV.Username)
 	setStr("WEBDAV_PASSWORD", &cfg.WebDAV.Password)
 	setStr("NOTIFY_WEBHOOK_URL", &cfg.Notify.WebhookURL)
 
-	if v := os.Getenv("APP_DEBUG"); v != "" {
-		if b, err := strconv.ParseBool(v); err == nil {
-			cfg.App.Debug = b
+	setBool := func(env string, dst *bool) {
+		if v := os.Getenv(env); v != "" {
+			if b, err := strconv.ParseBool(v); err == nil {
+				*dst = b
+			}
 		}
 	}
-	if v := os.Getenv("METRICS_ENABLED"); v != "" {
-		if b, err := strconv.ParseBool(v); err == nil {
-			cfg.Server.MetricsEnabled = b
-		}
-	}
-	if v := os.Getenv("RELAY_INCLUDE_LOCKED"); v != "" {
-		if b, err := strconv.ParseBool(v); err == nil {
-			cfg.Relay.IncludeLocked = b
-		}
-	}
+	setBool("APP_DEBUG", &cfg.App.Debug)
+	setBool("METRICS_ENABLED", &cfg.Server.MetricsEnabled)
+	setBool("RELAY_INCLUDE_LOCKED", &cfg.Relay.IncludeLocked)
+	setBool("RELAY_EXT_FILTER_ENABLED", &cfg.Relay.ExtFilterEnabled)
+	setBool("RELAY_REMUX_ENABLED", &cfg.Relay.RemuxEnabled)
+	setBool("RELAY_TRANSCODE_ENABLED", &cfg.Relay.TranscodeEnabled)
+
 	if v := os.Getenv("RELAY_MAX_BATCH_GB"); v != "" {
 		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
 			cfg.Relay.MaxBatchGB = n
@@ -220,21 +225,6 @@ func applyEnv(cfg *Config) {
 	if v := os.Getenv("RELAY_MAX_BATCH_COUNT"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
 			cfg.Relay.MaxBatchCount = n
-		}
-	}
-
-	setStr("TOOLS_PROXY", &cfg.App.ToolsProxy)
-	setStr("RELAY_UNSUPPORTED_TAG", &cfg.Relay.UnsupportedTag)
-	setStr("RELAY_BLOCKED_EXTS", &cfg.Relay.BlockedExts)
-	setStr("RELAY_EXT_ACTION", &cfg.Relay.ExtAction)
-	if v := os.Getenv("RELAY_REMUX_ENABLED"); v != "" {
-		if b, err := strconv.ParseBool(v); err == nil {
-			cfg.Relay.RemuxEnabled = b
-		}
-	}
-	if v := os.Getenv("RELAY_TRANSCODE_ENABLED"); v != "" {
-		if b, err := strconv.ParseBool(v); err == nil {
-			cfg.Relay.TranscodeEnabled = b
 		}
 	}
 }
