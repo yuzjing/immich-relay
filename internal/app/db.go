@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/yuzjing/immich-relay/internal/config"
 	_ "modernc.org/sqlite"
 )
 
@@ -32,6 +33,8 @@ CREATE TABLE IF NOT EXISTS batch_items (
 	visibility      TEXT NOT NULL DEFAULT 'timeline',
 	live_video_id   TEXT NOT NULL DEFAULT '',
 	is_live         INTEGER NOT NULL DEFAULT 0,
+	cache_path      TEXT NOT NULL DEFAULT '',
+	transcode_info  TEXT NOT NULL DEFAULT '',
 	size_bytes      INTEGER NOT NULL,
 	file_created_at TEXT NOT NULL,
 	state           TEXT NOT NULL,
@@ -105,6 +108,8 @@ func openRelayDB(dbPath string) (*sql.DB, error) {
 		{"visibility", "TEXT NOT NULL DEFAULT 'timeline'"},
 		{"live_video_id", "TEXT NOT NULL DEFAULT ''"},
 		{"is_live", "INTEGER NOT NULL DEFAULT 0"},
+		{"cache_path", "TEXT NOT NULL DEFAULT ''"},
+		{"transcode_info", "TEXT NOT NULL DEFAULT ''"},
 	} {
 		if err := ensureColumn(db, "batch_items", col[0], col[1]); err != nil {
 			db.Close()
@@ -205,19 +210,26 @@ func saveAutopilotConfig(db *sql.DB, slug string, cfg AutopilotConfig) error {
 	return err
 }
 
-func loadRelayLimits(db *sql.DB, slug string, defMode string, defGB int64, defCount int, defLiveMode string, defIncludeLocked bool) (RelayLimits, error) {
-	if defMode == "" {
-		defMode = "size"
-	}
-	if defLiveMode == "" {
-		defLiveMode = "still_only"
-	}
+func loadRelayLimits(db *sql.DB, slug string, def config.RelayConfig) (RelayLimits, error) {
 	lim := RelayLimits{
-		Mode:          defMode,
-		MaxBatchGB:    defGB,
-		MaxBatchCount: defCount,
-		LivePhotoMode: defLiveMode,
-		IncludeLocked: defIncludeLocked,
+		Mode:             def.LimitMode,
+		MaxBatchGB:       def.MaxBatchGB,
+		MaxBatchCount:    def.MaxBatchCount,
+		LivePhotoMode:    def.LivePhotoMode,
+		IncludeLocked:    def.IncludeLocked,
+		BlockedExts:      def.BlockedExts,
+		ExtAction:        def.ExtAction,
+		RemuxEnabled:     def.RemuxEnabled,
+		TranscodeEnabled: def.TranscodeEnabled,
+	}
+	if lim.Mode == "" {
+		lim.Mode = "size"
+	}
+	if lim.LivePhotoMode == "" {
+		lim.LivePhotoMode = "still_only"
+	}
+	if lim.ExtAction == "" {
+		lim.ExtAction = "skip"
 	}
 	var raw string
 	err := db.QueryRow(`SELECT value FROM settings WHERE key = ?`, "limits:"+slug).Scan(&raw)
@@ -231,10 +243,13 @@ func loadRelayLimits(db *sql.DB, slug string, defMode string, defGB int64, defCo
 		return lim, err
 	}
 	if lim.Mode == "" {
-		lim.Mode = defMode
+		lim.Mode = "size"
 	}
 	if lim.LivePhotoMode == "" {
-		lim.LivePhotoMode = defLiveMode
+		lim.LivePhotoMode = "still_only"
+	}
+	if lim.ExtAction == "" {
+		lim.ExtAction = "skip"
 	}
 	return lim, nil
 }
@@ -248,6 +263,27 @@ func saveRelayLimits(db *sql.DB, slug string, lim RelayLimits) error {
 		`INSERT INTO settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
 		"limits:"+slug, string(raw),
 	)
+	return err
+}
+
+func loadFFmpegState(db *sql.DB, defProxy string) FFmpegToolState {
+	st := FFmpegToolState{ProxyURL: defProxy}
+	var raw string
+	if err := db.QueryRow(`SELECT value FROM settings WHERE key = 'global:ffmpeg_tools'`).Scan(&raw); err == nil {
+		_ = json.Unmarshal([]byte(raw), &st)
+	}
+	if st.ProxyURL == "" {
+		st.ProxyURL = defProxy
+	}
+	return st
+}
+
+func saveFFmpegState(db *sql.DB, st FFmpegToolState) error {
+	raw, err := json.Marshal(st)
+	if err != nil {
+		return err
+	}
+	_, err = db.Exec(`INSERT INTO settings(key, value) VALUES('global:ffmpeg_tools', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, string(raw))
 	return err
 }
 

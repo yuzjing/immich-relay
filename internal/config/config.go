@@ -11,10 +11,11 @@ import (
 )
 
 type AppConfig struct {
-	Name    string `toml:"name"`
-	Env     string `toml:"env"`
-	Debug   bool   `toml:"debug"`
-	DataDir string `toml:"data_dir"`
+	Name       string `toml:"name"`
+	Env        string `toml:"env"`
+	Debug      bool   `toml:"debug"`
+	DataDir    string `toml:"data_dir"`
+	ToolsProxy string `toml:"tools_proxy"`
 }
 
 type ServerConfig struct {
@@ -34,15 +35,20 @@ type ImmichConfig struct {
 }
 
 type RelayConfig struct {
-	QueuedTag     string `toml:"queued_tag"`
-	SyncedTag     string `toml:"synced_tag"`
-	SkipTag       string `toml:"skip_tag"`
-	LimitMode     string `toml:"limit_mode"` // size | count | both
-	MaxBatchGB    int64  `toml:"max_batch_gb"`
-	MaxBatchCount int    `toml:"max_batch_count"`
-	LivePhotoMode string `toml:"live_photo_mode"` // skip_live | still_only | pair
-	IncludeLocked bool   `toml:"include_locked"`
-	SinceDate     string `toml:"since_date"`
+	QueuedTag        string `toml:"queued_tag"`
+	SyncedTag        string `toml:"synced_tag"`
+	SkipTag          string `toml:"skip_tag"`
+	UnsupportedTag   string `toml:"unsupported_tag"`
+	LimitMode        string `toml:"limit_mode"`
+	MaxBatchGB       int64  `toml:"max_batch_gb"`
+	MaxBatchCount    int    `toml:"max_batch_count"`
+	LivePhotoMode    string `toml:"live_photo_mode"`
+	IncludeLocked    bool   `toml:"include_locked"`
+	BlockedExts      string `toml:"blocked_exts"`
+	ExtAction        string `toml:"ext_action"` // skip | mark_unsupported
+	RemuxEnabled     bool   `toml:"remux_enabled"`
+	TranscodeEnabled bool   `toml:"transcode_enabled"`
+	SinceDate        string `toml:"since_date"`
 }
 
 type WebDAVConfig struct {
@@ -84,14 +90,19 @@ func defaultConfig() Config {
 			ExternalURL: "https://immich.lab.528900.xyz",
 		},
 		Relay: RelayConfig{
-			QueuedTag:     "gphotos-queued",
-			SyncedTag:     "gphotos-synced",
-			SkipTag:       "gphotos-skip",
-			LimitMode:     "size",
-			MaxBatchGB:    50,
-			MaxBatchCount: 5000,
-			LivePhotoMode: "still_only",
-			IncludeLocked: false,
+			QueuedTag:        "gphotos-queued",
+			SyncedTag:        "gphotos-synced",
+			SkipTag:          "gphotos-skip",
+			UnsupportedTag:   "gphotos-unsupported",
+			LimitMode:        "size",
+			MaxBatchGB:       50,
+			MaxBatchCount:    5000,
+			LivePhotoMode:    "still_only",
+			IncludeLocked:    false,
+			BlockedExts:      ".mov,.mkv,.avi,.webm,.dng,.cr2,.nef,.arw,.raf,.avif,.tiff",
+			ExtAction:        "skip",
+			RemuxEnabled:     false,
+			TranscodeEnabled: false,
 		},
 		WebDAV: WebDAVConfig{Prefix: "/dav", Username: "pixel"},
 	}
@@ -209,6 +220,21 @@ func applyEnv(cfg *Config) {
 	if v := os.Getenv("RELAY_MAX_BATCH_COUNT"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
 			cfg.Relay.MaxBatchCount = n
+		}
+	}
+
+	setStr("TOOLS_PROXY", &cfg.App.ToolsProxy)
+	setStr("RELAY_UNSUPPORTED_TAG", &cfg.Relay.UnsupportedTag)
+	setStr("RELAY_BLOCKED_EXTS", &cfg.Relay.BlockedExts)
+	setStr("RELAY_EXT_ACTION", &cfg.Relay.ExtAction)
+	if v := os.Getenv("RELAY_REMUX_ENABLED"); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			cfg.Relay.RemuxEnabled = b
+		}
+	}
+	if v := os.Getenv("RELAY_TRANSCODE_ENABLED"); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			cfg.Relay.TranscodeEnabled = b
 		}
 	}
 }

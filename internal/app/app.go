@@ -31,6 +31,17 @@ func (a *Application) Run(ctx context.Context) error {
 	}
 	defer db.Close()
 
+	tools, err := NewToolManager(a.cfg.App.DataDir, a.cfg.App.ToolsProxy, db)
+	if err != nil {
+		return err
+	}
+
+	prepCh := make(chan struct{}, 16)
+	for _, m := range ordered {
+		m.tools = tools
+		m.notifyPrep = prepCh
+	}
+
 	var webdavEnabled atomic.Bool
 	webdavEnabled.Store(loadBoolSetting(db, "global:webdav_enabled", true))
 
@@ -46,6 +57,25 @@ func (a *Application) Run(ctx context.Context) error {
 		return ordered[0]
 	}
 
+	// 后台异步预处理 Worker（FFmpeg Level 0/1/2）
+	go func() {
+		ticker := time.NewTicker(5 * time.Second)
+		defer ticker.Stop()
+		for {
+			for _, m := range ordered {
+				for m.ProcessPreparingOne(ctx) {
+				}
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-prepCh:
+			case <-ticker.C:
+			}
+		}
+	}()
+
+	// 每分钟：流量桶落盘 + 自动巡航调度
 	go func() {
 		ticker := time.NewTicker(time.Minute)
 		defer ticker.Stop()
@@ -224,6 +254,23 @@ func (a *Application) Run(ctx context.Context) error {
 		writeJSON(w, http.StatusOK, map[string]int{"skipped": count})
 	})
 
+	mux.HandleFunc("POST /api/batch/unsupported", func(w http.ResponseWriter, r *http.Request) {
+		m := resolveMgr(r)
+		var body struct {
+			AssetIDs []string `json:"asset_ids"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&body); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		count, err := m.MarkUnsupportedAssets(r.Context(), body.AssetIDs, "manual")
+		if err != nil {
+			writeErr(w, http.StatusBadGateway, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]int{"unsupported": count})
+	})
+
 	mux.HandleFunc("POST /api/batch/rollback", func(w http.ResponseWriter, r *http.Request) {
 		m := resolveMgr(r)
 		var seq int64
@@ -286,12 +333,13 @@ func (a *Application) Run(ctx context.Context) error {
 		m := resolveMgr(r)
 		q := r.URL.Query().Get("q")
 		st := r.URL.Query().Get("state")
-		items, err := m.TraceAssets(q, st, 120)
+		ext := r.URL.Query().Get("ext")
+		res, err := m.TraceAssets(q, st, ext, 120)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"items": items})
+		writeJSON(w, http.StatusOK, res)
 	})
 
 	mux.HandleFunc("POST /api/assets/{id}/skip", func(w http.ResponseWriter, r *http.Request) {
@@ -379,7 +427,49 @@ func (a *Application) Run(ctx context.Context) error {
 		writeJSON(w, http.StatusOK, map[string]string{"result": res})
 	})
 
-	// 兜底 JSON 404，防止未匹配 /api/ 落入静态托管返回 HTML
+	mux.HandleFunc("GET /api/tools/ffmpeg", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("check") == "1" {
+			st, err := tools.CheckLatest(r.Context(), r.URL.Query().Get("proxy"))
+			if err != nil {
+				writeErr(w, http.StatusBadGateway, err)
+				return
+			}
+			writeJSON(w, http.StatusOK, st)
+			return
+		}
+		writeJSON(w, http.StatusOK, tools.Snapshot())
+	})
+
+	mux.HandleFunc("POST /api/tools/ffmpeg/install", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			ProxyURL string `json:"proxy_url"`
+		}
+		_ = json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body)
+		go func(proxy string) {
+			if err := tools.InstallOrUpdate(context.Background(), proxy); err != nil {
+				slog.Error("FFmpeg 安装/更新失败", "err", err)
+			}
+		}(body.ProxyURL)
+		writeJSON(w, http.StatusAccepted, map[string]string{"status": "installing"})
+	})
+
+	mux.HandleFunc("DELETE /api/tools/ffmpeg", func(w http.ResponseWriter, r *http.Request) {
+		if err := tools.Uninstall(); err != nil {
+			writeErr(w, http.StatusConflict, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "uninstalled"})
+	})
+
+	mux.HandleFunc("POST /api/tools/ffmpeg/clear-cache", func(w http.ResponseWriter, r *http.Request) {
+		n, err := tools.ClearOrphanCache()
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]int{"removed": n})
+	})
+
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, errors.New("API route not found: "+r.Method+" "+r.URL.Path))
 	})

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -79,14 +80,22 @@ type AssetDetail struct {
 	ExifInfo         ExifInfo `json:"exifInfo"`
 }
 
+type ExtStat struct {
+	Ext   string `json:"ext"`
+	Count int    `json:"count"`
+	Bytes int64  `json:"bytes"`
+}
+
 type StatsBreakdown struct {
-	Total       int         `json:"total"`
-	Images      int         `json:"images"`
-	Videos      int         `json:"videos"`
-	LiveCount   int         `json:"live_count"`
-	LockedCount int         `json:"locked_count"`
-	Bytes       int64       `json:"bytes"`
-	ByYear      map[int]int `json:"by_year"`
+	Total       int                `json:"total"`
+	Images      int                `json:"images"`
+	Videos      int                `json:"videos"`
+	LiveCount   int                `json:"live_count"`
+	LockedCount int                `json:"locked_count"`
+	Bytes       int64              `json:"bytes"`
+	ByYear      map[int]int        `json:"by_year"`
+	ByExt       map[string]ExtStat `json:"by_ext"`
+	BySize      map[string]int     `json:"by_size"`
 }
 
 type searchRequest struct {
@@ -207,8 +216,28 @@ func buildBaseFilter(sinceDate string) *searchFilter {
 	return f
 }
 
+func sizeBucketLabel(bytes int64) string {
+	const mb = 1024 * 1024
+	switch {
+	case bytes < 2*mb:
+		return "<2MB"
+	case bytes < 10*mb:
+		return "2-10MB"
+	case bytes < 50*mb:
+		return "10-50MB"
+	case bytes < 200*mb:
+		return "50-200MB"
+	default:
+		return ">200MB"
+	}
+}
+
 func (c *ImmichClient) collectStats(ctx context.Context, ownerID string, filter *searchFilter, includeLocked bool) (StatsBreakdown, error) {
-	stats := StatsBreakdown{ByYear: make(map[int]int)}
+	stats := StatsBreakdown{
+		ByYear: make(map[int]int),
+		ByExt:  make(map[string]ExtStat),
+		BySize: make(map[string]int),
+	}
 	cursor := ""
 	for {
 		req := searchRequest{
@@ -225,7 +254,6 @@ func (c *ImmichClient) collectStats(ctx context.Context, ownerID string, filter 
 			if ownerID != "" && it.OwnerID != ownerID {
 				continue
 			}
-			// 实况伴生隐藏 .MOV 不计入逻辑资产数，避免重复统计
 			if it.Visibility == "hidden" {
 				continue
 			}
@@ -238,8 +266,9 @@ func (c *ImmichClient) collectStats(ctx context.Context, ownerID string, filter 
 			if it.LivePhotoVideoID != nil && *it.LivePhotoVideoID != "" {
 				stats.LiveCount++
 			}
+			sz := it.ExifInfo.FileSizeInByte
 			stats.Total++
-			stats.Bytes += it.ExifInfo.FileSizeInByte
+			stats.Bytes += sz
 			if it.Type == "VIDEO" {
 				stats.Videos++
 			} else {
@@ -248,6 +277,16 @@ func (c *ImmichClient) collectStats(ctx context.Context, ownerID string, filter 
 			if y := it.FileCreatedAt.Local().Year(); y >= 1970 && y <= 2100 {
 				stats.ByYear[y]++
 			}
+			ext := strings.ToLower(filepath.Ext(it.OriginalFileName))
+			if ext == "" {
+				ext = "(none)"
+			}
+			es := stats.ByExt[ext]
+			es.Ext = ext
+			es.Count++
+			es.Bytes += sz
+			stats.ByExt[ext] = es
+			stats.BySize[sizeBucketLabel(sz)]++
 		}
 		if res.Assets.NextCursor == nil || *res.Assets.NextCursor == "" {
 			break

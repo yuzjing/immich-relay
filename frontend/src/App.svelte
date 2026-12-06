@@ -3,10 +3,37 @@
   type LiveWindow = '60s' | '15m' | '1h' | '6h' | '24h' | '7d' | 'custom';
   type LimitMode = 'size' | 'count' | 'both';
   type LivePhotoMode = 'skip_live' | 'still_only' | 'pair';
+  type ExtAction = 'skip' | 'mark_unsupported';
 
   interface UserSummary {
     slug: string;
     display_name: string;
+  }
+
+  interface ExtStat {
+    ext: string;
+    count: number;
+    bytes: number;
+  }
+
+  interface SizeBucketStat {
+    label: string;
+    count: number;
+  }
+
+  interface FFmpegToolState {
+    installed: boolean;
+    installing: boolean;
+    version: string;
+    release_tag: string;
+    installed_at: string;
+    tools_bytes: number;
+    latest_tag: string;
+    latest_published_at: string;
+    cache_files: number;
+    cache_bytes: number;
+    proxy_url: string;
+    last_error: string;
   }
 
   interface SpeedPoint {
@@ -59,6 +86,8 @@
     visibility: string;
     live_video_id: string;
     is_live: boolean;
+    cache_path: string;
+    transcode_info: string;
     size: number;
     file_created_at: string;
     state: string;
@@ -66,6 +95,13 @@
     pulled_at: string;
     freed_at: string;
     synced_at: string;
+  }
+
+  interface TraceResult {
+    items: RelayItem[];
+    total_count: number;
+    total_bytes: number;
+    by_ext: ExtStat[];
   }
 
   interface AssetDetail {
@@ -135,22 +171,32 @@
     live_pending_count: number;
     locked_pending_count: number;
     skipped_count: number;
+    unsupported_count: number;
+    preparing_count: number;
     synced_bytes: number;
     queued_bytes: number;
     pending_bytes: number;
+    unsupported_bytes: number;
     resident_cap_gb: number;
     limit_mode: LimitMode;
     max_batch_gb: number;
     max_batch_count: number;
     live_photo_mode: LivePhotoMode;
     include_locked: boolean;
+    blocked_exts: string;
+    ext_action: ExtAction;
+    remux_enabled: boolean;
+    transcode_enabled: boolean;
     webdav_prefix: string;
     webdav_enabled: boolean;
     metrics_enabled: boolean;
     stats_cached_at: string;
     media: MediaTelemetry;
     yearly: YearTelemetry[];
+    format_stats: ExtStat[];
+    size_buckets: SizeBucketStat[];
     live: LiveMetrics;
+    ffmpeg: FFmpegToolState;
     autopilot: AutopilotConfig;
     active_batches: BatchLease[];
     batches: BatchSummary[];
@@ -195,7 +241,8 @@
   let previewExpanded = $state(
     typeof localStorage !== 'undefined' ? localStorage.getItem('relay_preview_open') !== '0' : true
   );
-  let batchFilter = $state<'ALL' | 'QUEUED' | 'PULLED' | 'FREED_ON_PIXEL' | 'VIDEO' | 'LIVE'>('ALL');
+  let batchFilter = $state<'ALL' | 'PREPARING' | 'QUEUED' | 'PULLED' | 'FREED_ON_PIXEL' | 'VIDEO' | 'LIVE'>('ALL');
+  let batchExtFilter = $state('ALL');
   let batchPage = $state(0);
   const PAGE_SIZE = 40;
 
@@ -203,11 +250,19 @@
   let selectedIDs = $state<string[]>([]);
   const selectedSet = $derived(new Set(selectedIDs));
 
+  // 策略表单
   let limitMode = $state<LimitMode>('size');
   let limitGB = $state(50);
   let limitCount = $state(5000);
   let livePhotoMode = $state<LivePhotoMode>('still_only');
   let includeLocked = $state(false);
+  let blockedExts = $state('.mov,.mkv,.avi,.webm,.dng,.cr2,.nef,.arw,.raf,.avif,.tiff');
+  let extAction = $state<ExtAction>('skip');
+  let remuxEnabled = $state(false);
+  let transcodeEnabled = $state(false);
+
+  let ffmpegOpen = $state(false);
+  let toolProxy = $state('');
 
   let apDraft = $state<AutopilotConfig>({
     enabled: false,
@@ -226,7 +281,8 @@
 
   let traceQuery = $state('');
   let traceState = $state('ALL');
-  let traceResults = $state<RelayItem[]>([]);
+  let traceExt = $state('ALL');
+  let traceResult = $state<TraceResult | null>(null);
 
   let inspectedSeq = $state<number | null>(null);
   let inspectedItems = $state<RelayItem[]>([]);
@@ -237,6 +293,7 @@
   let previewDetail = $state<AssetDetail | null>(null);
 
   const memberColors = ['var(--mauve)', 'var(--teal)', 'var(--peach)', 'var(--sky)', 'var(--pink)'];
+  const warnExts = new Set(['.mov', '.mkv', '.avi', '.webm', '.dng', '.cr2', '.nef', '.arw', '.raf', '.avif', '.tiff']);
 
   const userParam = $derived(currentUserSlug ? `user=${encodeURIComponent(currentUserSlug)}` : '');
   const activeBatches = $derived(status?.active_batches ?? []);
@@ -249,7 +306,7 @@
     const out: RelayItem[] = [];
     for (const b of activeBatches) {
       for (const it of b.items ?? []) {
-        if (it.state === 'QUEUED' || it.state === 'PULLED' || it.state === 'FREED_ON_PIXEL') {
+        if (it.state === 'PREPARING' || it.state === 'QUEUED' || it.state === 'PULLED' || it.state === 'FREED_ON_PIXEL') {
           out.push(it);
         }
       }
@@ -262,11 +319,22 @@
     const found = activeBatches.find((b) => b.batch_seq === selectedActiveSeq);
     if (!found) return allActiveItems;
     return (found.items ?? []).filter(
-      (i) => i.state === 'QUEUED' || i.state === 'PULLED' || i.state === 'FREED_ON_PIXEL'
+      (i) => i.state === 'PREPARING' || i.state === 'QUEUED' || i.state === 'PULLED' || i.state === 'FREED_ON_PIXEL'
     );
   });
 
-  const allQueuedCount = $derived(allActiveItems.filter((i) => i.state === 'QUEUED').length);
+  const viewExts = $derived.by(() => {
+    const s = new Set<string>();
+    for (const it of viewItems) {
+      const idx = it.original_name.lastIndexOf('.');
+      if (idx > 0) s.add(it.original_name.slice(idx).toLowerCase());
+    }
+    return Array.from(s).sort();
+  });
+
+  const allPrepOrQueued = $derived(
+    allActiveItems.filter((i) => i.state === 'PREPARING' || i.state === 'QUEUED').length
+  );
   const allPulledCount = $derived(allActiveItems.filter((i) => i.state === 'PULLED').length);
   const allFreedCount = $derived(allActiveItems.filter((i) => i.state === 'FREED_ON_PIXEL').length);
   const allActiveImages = $derived(allActiveItems.filter((i) => i.type !== 'VIDEO').length);
@@ -274,7 +342,7 @@
   const allActiveLive = $derived(allActiveItems.filter((i) => i.is_live).length);
   const allActiveBytes = $derived(allActiveItems.reduce((a, i) => a + i.size, 0));
   const residentBytes = $derived(
-    allActiveItems.filter((i) => i.state === 'QUEUED' || i.state === 'PULLED').reduce((a, i) => a + i.size, 0)
+    allActiveItems.filter((i) => i.state === 'PREPARING' || i.state === 'QUEUED' || i.state === 'PULLED').reduce((a, i) => a + i.size, 0)
   );
 
   const viewFreedCount = $derived(viewItems.filter((i) => i.state === 'FREED_ON_PIXEL').length);
@@ -290,13 +358,16 @@
   const canLockNext = $derived.by(() => {
     if (!status) return false;
     if (status.pending_count === 0) return false;
-    if (allQueuedCount > 0) return false;
+    if (allPrepOrQueued > 0) return false;
     const capBytes = (status.resident_cap_gb || 85) * 1024 * 1024 * 1024;
     return capBytes - residentBytes >= 256 * 1024 * 1024;
   });
 
   const filteredBatchItems = $derived.by(() => {
     return viewItems.filter((i) => {
+      if (batchExtFilter !== 'ALL' && !i.original_name.toLowerCase().endsWith(batchExtFilter)) {
+        return false;
+      }
       if (batchFilter === 'ALL') return true;
       if (batchFilter === 'VIDEO') return i.type === 'VIDEO';
       if (batchFilter === 'LIVE') return i.is_live;
@@ -320,7 +391,7 @@
     const s = status?.synced_count ?? 0;
     const q = status?.queued_count ?? 0;
     const p = status?.pending_count ?? 0;
-    const k = status?.skipped_count ?? 0;
+    const k = (status?.skipped_count ?? 0) + (status?.unsupported_count ?? 0);
     const managedCount = Math.max(1, s + q + p);
     const total = Math.max(1, s + q + p + k);
 
@@ -350,6 +421,13 @@
       ]
     };
   });
+
+  const maxFormatCount = $derived(
+    Math.max(1, ...(status?.format_stats ?? []).map((f) => f.count))
+  );
+  const maxSizeBucket = $derived(
+    Math.max(1, ...(status?.size_buckets ?? []).map((b) => b.count))
+  );
 
   const yearlyStats = $derived.by(() => {
     const list = status?.yearly ?? [];
@@ -406,7 +484,11 @@
       status.max_batch_gb !== limitGB ||
       status.max_batch_count !== limitCount ||
       status.live_photo_mode !== livePhotoMode ||
-      status.include_locked !== includeLocked
+      status.include_locked !== includeLocked ||
+      status.blocked_exts !== blockedExts ||
+      status.ext_action !== extAction ||
+      status.remux_enabled !== remuxEnabled ||
+      status.transcode_enabled !== transcodeEnabled
     );
   });
 
@@ -577,7 +659,7 @@
     selectedActiveSeq = 0;
     selectedIDs = [];
     inspectedSeq = null;
-    traceResults = [];
+    traceResult = null;
     batchPage = 0;
     batchHistPage = 0;
     await refresh(false);
@@ -600,6 +682,11 @@
       limitCount = data.max_batch_count;
       livePhotoMode = data.live_photo_mode || 'still_only';
       includeLocked = !!data.include_locked;
+      blockedExts = data.blocked_exts ?? '';
+      extAction = data.ext_action || 'skip';
+      remuxEnabled = !!data.remux_enabled;
+      transcodeEnabled = !!data.transcode_enabled;
+      if (!toolProxy && data.ffmpeg?.proxy_url) toolProxy = data.ffmpeg.proxy_url;
 
       if (selectedActiveSeq > 0 && !(data.active_batches ?? []).some((b: BatchLease) => b.batch_seq === selectedActiveSeq)) {
         selectedActiveSeq = 0;
@@ -631,7 +718,23 @@
       notice = successText;
       selectedIDs = [];
       await refreshAll(true);
-      if (traceResults.length > 0 || traceState !== 'ALL') await runTrace();
+      if (traceResult !== null || traceState !== 'ALL' || traceExt !== 'ALL') await runTrace();
+    } catch (e) {
+      errorMsg = e instanceof Error ? e.message : String(e);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function checkLatestFFmpeg() {
+    busy = true;
+    errorMsg = '';
+    try {
+      const res = await fetch(`/api/tools/ffmpeg?check=1&proxy=${encodeURIComponent(toolProxy)}`);
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || '检查失败');
+      if (status) status = { ...status, ffmpeg: data };
+      notice = `BtbN 最新版: ${data.latest_tag} (${fmtTime(data.latest_published_at)})`;
     } catch (e) {
       errorMsg = e instanceof Error ? e.message : String(e);
     } finally {
@@ -656,10 +759,10 @@
 
   async function runTrace() {
     const res = await fetch(
-      withUser(`/api/trace?q=${encodeURIComponent(traceQuery)}&state=${encodeURIComponent(traceState)}`)
+      withUser(`/api/trace?q=${encodeURIComponent(traceQuery)}&state=${encodeURIComponent(traceState)}&ext=${encodeURIComponent(traceExt)}`)
     );
     const data = await res.json();
-    if (res.ok) traceResults = data.items ?? [];
+    if (res.ok) traceResult = data;
   }
 
   async function openPreview(item: RelayItem) {
@@ -682,7 +785,11 @@
   $effect(() => {
     initApp();
     const timer = window.setInterval(() => {
-      if (!document.hidden) fetchLiveMetrics();
+      if (document.hidden) return;
+      fetchLiveMetrics();
+      if (status?.ffmpeg?.installing || (status?.preparing_count ?? 0) > 0) {
+        refresh(false);
+      }
     }, 2500);
     return () => clearInterval(timer);
   });
@@ -692,11 +799,14 @@
   <div class="shell">
     <header class="topbar">
       <div class="brand">
-        <span class="led" class:active={live.active_streams > 0 || currentStep === 2 || currentStep === 3}></span>
+        <span class="led" class:active={live.active_streams > 0 || (status?.preparing_count ?? 0) > 0 || currentStep === 2 || currentStep === 3}></span>
         <span class="title">IMMICH-RELAY</span>
         <span class="tag">{multiUserMode ? 'FAMILY' : (status?.user_name ?? '...')}</span>
         {#if live.active_streams > 0}
           <span class="live-badge mono">LIVE {live.current_mbps.toFixed(1)} MB/s</span>
+        {/if}
+        {#if (status?.preparing_count ?? 0) > 0}
+          <span class="prep-badge mono">FFMPEG 预处理中: {status?.preparing_count}</span>
         {/if}
       </div>
 
@@ -787,7 +897,7 @@
         </div>
       {/if}
 
-      <!-- 1. 四维全对齐 KPI 卡片 (同心双环 COVERAGE) -->
+      <!-- 1. 四维全对齐 KPI 卡片 -->
       <section class="kpi-grid">
         <div class="panel kpi">
           <div class="kpi-top">
@@ -877,12 +987,13 @@
             <span>图 {status.media.images_pending.toLocaleString()} · 视 {status.media.videos_pending.toLocaleString()}</span>
             {#if status.live_pending_count > 0}<span class="micro-pill live-pill">iOS实况 {status.live_pending_count}</span>{/if}
             {#if status.locked_pending_count > 0}<span class="micro-pill lock-pill">锁定 {status.locked_pending_count}</span>{/if}
+            {#if status.unsupported_count > 0}<span class="micro-pill unsup-pill">不支持 {status.unsupported_count}</span>{/if}
             {#if status.skipped_count > 0}<span class="micro-pill skip-pill">跳过 {status.skipped_count}</span>{/if}
           </div>
         </div>
       </section>
 
-      <!-- 2. 三栏全彩实用图表 -->
+      <!-- 2. 遥测图表区：WebDAV 速率 + 媒体格式与体积分布 + 批次体量 + 年份分布 -->
       <section class="charts-row">
         <div class="panel chart-panel">
           <div class="panel-header fixed-head">
@@ -954,7 +1065,7 @@
           </div>
 
           <div class="vol-split-wrap">
-            <div class="vol-split-bar" title="全库总字节分布: 绿=已上云 / 橙=队列 / 蓝=待传">
+            <div class="vol-split-bar">
               <div class="green-bg" style={`width:${(status.synced_bytes / Math.max(1, coverageStats.totalBytes)) * 100}%`}></div>
               <div class="peach-bg" style={`width:${(status.queued_bytes / Math.max(1, coverageStats.totalBytes)) * 100}%`}></div>
               <div class="sky-bg" style={`width:${(status.pending_bytes / Math.max(1, coverageStats.totalBytes)) * 100}%`}></div>
@@ -992,6 +1103,49 @@
                 </div>
               {/each}
             {/if}
+          </div>
+        </div>
+
+        <!-- 媒体格式与体积分布卡片 -->
+        <div class="panel chart-panel chart-wide">
+          <div class="panel-header fixed-head">
+            <span class="panel-title">MEDIA FORMAT & SIZE DISTRIBUTION (全库格式 & 大小分布)</span>
+            <span class="muted mono">
+              {#if status.unsupported_count > 0}
+                已隔离不支持 {status.unsupported_count} 项 ({fmtBytes(status.unsupported_bytes)})
+              {:else}
+                零额外 API 扫描 · 橙色后缀建议关注兼容性
+              {/if}
+            </span>
+          </div>
+          <div class="format-split">
+            <div class="ext-list">
+              {#each (status.format_stats ?? []).slice(0, 8) as fs (fs.ext)}
+                <div class="ext-row mono">
+                  <span class="ext-name" class:peach={warnExts.has(fs.ext)}>{fs.ext}</span>
+                  <div class="ext-track">
+                    <div
+                      class="ext-fill"
+                      class:peach-bg={warnExts.has(fs.ext)}
+                      class:lavender-bg={!warnExts.has(fs.ext)}
+                      style={`width:${Math.max(2, (fs.count / maxFormatCount) * 100)}%`}
+                    ></div>
+                  </div>
+                  <span class="ext-val">{fs.count.toLocaleString()} ({fmtBytes(fs.bytes)})</span>
+                </div>
+              {/each}
+            </div>
+            <div class="size-bars">
+              {#each (status.size_buckets ?? []) as sb (sb.label)}
+                <div class="s-slot" title={`${sb.label}: ${sb.count.toLocaleString()} 项`}>
+                  <span class="s-num mono">{sb.count > 999 ? `${(sb.count / 1000).toFixed(1)}k` : sb.count}</span>
+                  <div class="s-well">
+                    <div class="s-fill sky-bg" style={`height:${Math.max(4, (sb.count / maxSizeBucket) * 100)}%`}></div>
+                  </div>
+                  <span class="bar-year mono">{sb.label}</span>
+                </div>
+              {/each}
+            </div>
           </div>
         </div>
 
@@ -1036,7 +1190,7 @@
         {/if}
       </section>
 
-      <!-- 3. 多活跃批次控制中心 -->
+      <!-- 3. 多活跃批次控制中心 + 格式/FFmpeg 控制 -->
       <section class="panel">
         <div class="panel-header">
           <div class="stepper">
@@ -1050,7 +1204,7 @@
           </div>
 
           <div class="limit-editor mono">
-            <select bind:value={limitMode} title="批次上限模式">
+            <select bind:value={limitMode}>
               <option value="size">按容量上限</option>
               <option value="count">按数量上限</option>
               <option value="both">双限(先到先停)</option>
@@ -1068,10 +1222,14 @@
               <option value="pair">iOS实况(HEIC+MOV): 成对双传</option>
             </select>
 
-            <label class="toggle" title="勾选后将包含 Immich 已锁定文件夹(locked)的私密资产">
+            <label class="toggle">
               <input type="checkbox" bind:checked={includeLocked} />
               <span>含锁定箱</span>
             </label>
+
+            <button class="btn-mini" onclick={() => (ffmpegOpen = !ffmpegOpen)}>
+              {ffmpegOpen ? '▾ 格式/FFmpeg' : '▸ 格式/FFmpeg'}
+            </button>
 
             <button
               class="btn-mini"
@@ -1083,7 +1241,11 @@
                   max_batch_gb: limitGB,
                   max_batch_count: limitCount,
                   live_photo_mode: livePhotoMode,
-                  include_locked: includeLocked
+                  include_locked: includeLocked,
+                  blocked_exts: blockedExts,
+                  ext_action: extAction,
+                  remux_enabled: remuxEnabled,
+                  transcode_enabled: transcodeEnabled
                 })}
             >
               {policyDirty ? '保存策略 *' : '保存策略'}
@@ -1091,13 +1253,65 @@
           </div>
         </div>
 
+        {#if ffmpegOpen}
+          <div class="ff-drawer mono">
+            <div class="ff-row">
+              <span>拦截扩展名:</span>
+              <input class="ext-input" type="text" bind:value={blockedExts} placeholder=".mov,.mkv,.dng" />
+              <span>遇到时:</span>
+              <select bind:value={extAction}>
+                <option value="skip">暂跳过留待最后</option>
+                <option value="mark_unsupported">自动标为不支持</option>
+              </select>
+              <label class="toggle"><input type="checkbox" bind:checked={remuxEnabled} disabled={!status.ffmpeg.installed} /><span>Level1: 无损换壳(.mp4)</span></label>
+              <label class="toggle"><input type="checkbox" bind:checked={transcodeEnabled} disabled={!status.ffmpeg.installed} /><span>Level2: 10-bit有损转H.264</span></label>
+            </div>
+            <div class="ff-row">
+              <span>
+                FFmpeg工具:
+                {#if status.ffmpeg.installing}
+                  <b class="peach">正在下载解压中...</b>
+                {:else if status.ffmpeg.installed}
+                  <b class="green">已就绪 ({status.ffmpeg.release_tag || 'installed'}, {fmtBytes(status.ffmpeg.tools_bytes)})</b>
+                {:else}
+                  <b class="muted">未安装 (按需拉取 BtbN 静态版)</b>
+                {/if}
+                {#if status.ffmpeg.latest_tag} · 最新: {status.ffmpeg.latest_tag}{/if}
+                {#if status.ffmpeg.cache_files > 0} · 缓存 {status.ffmpeg.cache_files} 项 ({fmtBytes(status.ffmpeg.cache_bytes)}){/if}
+              </span>
+              <div class="actions">
+                <input class="proxy-in" type="text" bind:value={toolProxy} placeholder="代理(如 http://sing-box:50000)" />
+                <button class="btn-mini" disabled={busy || status.ffmpeg.installing} onclick={checkLatestFFmpeg}>检查新版</button>
+                <button
+                  class="btn-mini btn-primary"
+                  disabled={busy || status.ffmpeg.installing}
+                  onclick={() => act('/api/tools/ffmpeg/install', '已触发后台下载/更新 FFmpeg', { proxy_url: toolProxy })}
+                >
+                  {status.ffmpeg.installed ? '更新工具' : '下载安装'}
+                </button>
+                {#if status.ffmpeg.installed}
+                  <button class="btn-mini btn-danger" disabled={busy || status.ffmpeg.installing} onclick={() => act('/api/tools/ffmpeg', '已卸载 FFmpeg 工具', undefined, 'DELETE')}>
+                    卸载工具
+                  </button>
+                {/if}
+                {#if status.ffmpeg.cache_files > 0}
+                  <button class="btn-mini" disabled={busy} onclick={() => act('/api/tools/ffmpeg/clear-cache', '已清理孤儿转码缓存')}>清缓存</button>
+                {/if}
+              </div>
+            </div>
+            {#if status.ffmpeg.last_error}
+              <div class="banner err" style="margin:0;">FFmpeg Err: {status.ffmpeg.last_error}</div>
+            {/if}
+          </div>
+        {/if}
+
         <div class="policy-hint mono muted">
           下次锁定生效策略：
           {#if status.limit_mode === 'size'}按容量 {status.max_batch_gb} GiB
           {:else if status.limit_mode === 'count'}按数量 {status.max_batch_count} 项
           {:else}双限 {status.max_batch_gb} GiB/{status.max_batch_count} 项{/if}
           · iOS实况={status.live_photo_mode === 'skip_live' ? '跳过' : status.live_photo_mode === 'still_only' ? '仅主图' : '双传'}
-          · 锁定箱={status.include_locked ? '包含' : '跳过'}
+          · FFmpeg={status.transcode_enabled ? 'L1+L2转码' : status.remux_enabled ? '仅L1换壳' : `关闭(${status.ext_action === 'mark_unsupported' ? '自动标不支持' : '跳过'}: ${status.blocked_exts || '无'})`}
         </div>
 
         {#if activeBatches.length > 0}
@@ -1107,7 +1321,7 @@
                 全部活跃 ({activeBatches.length}批 / {allActiveItems.length}项)
               </button>
               {#each activeBatches as ab (ab.batch_seq)}
-                {@const abItems = (ab.items ?? []).filter((i) => i.state === 'QUEUED' || i.state === 'PULLED' || i.state === 'FREED_ON_PIXEL')}
+                {@const abItems = (ab.items ?? []).filter((i) => i.state === 'PREPARING' || i.state === 'QUEUED' || i.state === 'PULLED' || i.state === 'FREED_ON_PIXEL')}
                 <button class:active={selectedActiveSeq === ab.batch_seq} onclick={() => { selectedActiveSeq = ab.batch_seq; batchPage = 0; }}>
                   #{ab.batch_seq} ({abItems.length}项)
                 </button>
@@ -1139,13 +1353,13 @@
             <button
               class="btn-primary"
               disabled={busy || !canLockNext || policyDirty}
-              title={policyDirty ? '策略已修改，请先点击右上角「保存策略」' : allQueuedCount > 0 ? '请先在 Pixel 拉取完当前 QUEUED 项' : '锁定下一批增量资产加入 WebDAV 队列'}
-              onclick={() => act('/api/batch/next', '已锁定新批次加入 WebDAV 队列，请在 Pixel XL 运行 RoundSync 拉取')}
+              title={policyDirty ? '策略已修改，请先点击右上角「保存策略」' : allPrepOrQueued > 0 ? '请先完成转码/拉取' : '锁定下一批增量资产加入 WebDAV 队列'}
+              onclick={() => act('/api/batch/next', '已锁定新批次加入队列')}
             >
               {#if policyDirty}
                 请先保存策略
-              {:else if allQueuedCount > 0}
-                等待拉取 ({allQueuedCount} 项)
+              {:else if allPrepOrQueued > 0}
+                等待拉取/处理 ({allPrepOrQueued} 项)
               {:else}
                 锁定下一批 ({status.limit_mode === 'count' ? `${status.max_batch_count} 项` : `${status.max_batch_gb} GB`})
               {/if}
@@ -1156,27 +1370,25 @@
                 class="btn-primary"
                 class:armed={confirmKey === 'commit-selected'}
                 disabled={busy}
-                onclick={() =>
-                  armConfirm('commit-selected', () =>
-                    act('/api/batch/commit', `已部分提交选中的 ${selectedIDs.length} 项为 gphotos-synced`, {
-                      asset_ids: selectedIDs
-                    })
-                  )}
+                onclick={() => armConfirm('commit-selected', () => act('/api/batch/commit', `已部分提交 ${selectedIDs.length} 项`, { asset_ids: selectedIDs }))}
               >
-                {confirmKey === 'commit-selected' ? `确认提交选中的 ${selectedIDs.length} 项?` : `提交选中 (${selectedIDs.length})`}
+                {confirmKey === 'commit-selected' ? `确认提交 ${selectedIDs.length} 项?` : `提交选中 (${selectedIDs.length})`}
+              </button>
+              <button
+                class="btn-ghost"
+                class:armed={confirmKey === 'unsup-selected'}
+                disabled={busy}
+                onclick={() => armConfirm('unsup-selected', () => act('/api/batch/unsupported', `已标为不支持 ${selectedIDs.length} 项`, { asset_ids: selectedIDs }))}
+              >
+                {confirmKey === 'unsup-selected' ? `确认标为不支持?` : `标为不支持 (${selectedIDs.length})`}
               </button>
               <button
                 class="btn-danger"
                 class:armed={confirmKey === 'skip-selected'}
                 disabled={busy}
-                onclick={() =>
-                  armConfirm('skip-selected', () =>
-                    act('/api/batch/skip', `已永久跳过选中的 ${selectedIDs.length} 项`, {
-                      asset_ids: selectedIDs
-                    })
-                  )}
+                onclick={() => armConfirm('skip-selected', () => act('/api/batch/skip', `已永久跳过 ${selectedIDs.length} 项`, { asset_ids: selectedIDs }))}
               >
-                {confirmKey === 'skip-selected' ? `确认永久跳过 ${selectedIDs.length} 项?` : `跳过选中 (${selectedIDs.length})`}
+                {confirmKey === 'skip-selected' ? `确认跳过 ${selectedIDs.length} 项?` : `跳过选中 (${selectedIDs.length})`}
               </button>
             {/if}
 
@@ -1185,11 +1397,7 @@
                 class={allFreedCount > 0 ? 'btn-primary' : 'btn-ghost'}
                 class:armed={confirmKey === 'commit-freed-all'}
                 disabled={busy || allFreedCount === 0}
-                title="仅提交 Google Photos 释放空间后通过 RoundSync 回传确认的资产"
-                onclick={() =>
-                  armConfirm('commit-freed-all', () =>
-                    act('/api/batch/commit?mode=freed', `已提交全部活跃批次中 ${allFreedCount} 个已释放资产`)
-                  )}
+                onclick={() => armConfirm('commit-freed-all', () => act('/api/batch/commit?mode=freed', `已提交全部活跃批次中 ${allFreedCount} 个已释放资产`))}
               >
                 {confirmKey === 'commit-freed-all' ? '确认提交全部已释放?' : `提交已释放 (${allFreedCount})`}
               </button>
@@ -1198,10 +1406,7 @@
                 class={viewFreedCount > 0 ? 'btn-primary' : 'btn-ghost'}
                 class:armed={confirmKey === `commit-freed-${selectedActiveSeq}`}
                 disabled={busy || viewFreedCount === 0}
-                onclick={() =>
-                  armConfirm(`commit-freed-${selectedActiveSeq}`, () =>
-                    act(`/api/batch/commit?mode=freed&seq=${selectedActiveSeq}`, `已提交 #${selectedActiveSeq} 中 ${viewFreedCount} 个已释放资产`)
-                  )}
+                onclick={() => armConfirm(`commit-freed-${selectedActiveSeq}`, () => act(`/api/batch/commit?mode=freed&seq=${selectedActiveSeq}`, `已提交 #${selectedActiveSeq} 中 ${viewFreedCount} 个已释放资产`))}
               >
                 {confirmKey === `commit-freed-${selectedActiveSeq}` ? '确认提交本批已释放?' : `提交本批已释放 (${viewFreedCount})`}
               </button>
@@ -1212,10 +1417,7 @@
                 class="btn-ghost"
                 class:armed={confirmKey === `commit-force-${selectedActiveSeq}`}
                 disabled={busy}
-                onclick={() =>
-                  armConfirm(`commit-force-${selectedActiveSeq}`, () =>
-                    act(`/api/batch/commit?seq=${selectedActiveSeq}`, `已强制提交 Batch #${selectedActiveSeq}`)
-                  )}
+                onclick={() => armConfirm(`commit-force-${selectedActiveSeq}`, () => act(`/api/batch/commit?seq=${selectedActiveSeq}`, `已强制提交 Batch #${selectedActiveSeq}`))}
               >
                 {confirmKey === `commit-force-${selectedActiveSeq}` ? '确认强制 Commit 本批?' : `强制 Commit #${selectedActiveSeq}`}
               </button>
@@ -1223,10 +1425,7 @@
                 class="btn-danger"
                 class:armed={confirmKey === `rollback-${selectedActiveSeq}`}
                 disabled={busy}
-                onclick={() =>
-                  armConfirm(`rollback-${selectedActiveSeq}`, () =>
-                    act(`/api/batch/rollback?seq=${selectedActiveSeq}`, `已回滚 Batch #${selectedActiveSeq}`)
-                  )}
+                onclick={() => armConfirm(`rollback-${selectedActiveSeq}`, () => act(`/api/batch/rollback?seq=${selectedActiveSeq}`, `已回滚 Batch #${selectedActiveSeq}`))}
               >
                 {confirmKey === `rollback-${selectedActiveSeq}` ? '确认回滚本批?' : `回滚 #${selectedActiveSeq}`}
               </button>
@@ -1235,7 +1434,7 @@
         </div>
 
         {#if viewItems.length > 0 && viewBytesTotal > 0}
-          <div class="vol-progress" title="按体积比例: 绿=已释放 / 橙=已拉取 / 蓝=待拉取">
+          <div class="vol-progress">
             <div class="green-bg" style={`width:${(viewFreedBytes / viewBytesTotal) * 100}%`}></div>
             <div class="peach-bg" style={`width:${(viewPulledBytes / viewBytesTotal) * 100}%`}></div>
           </div>
@@ -1246,7 +1445,7 @@
                 {previewExpanded ? '▾ 收起预览' : `▸ 展开预览 (${viewItems.length})`}
               </button>
               {#if previewExpanded}
-                {#each [['ALL', '全部'], ['QUEUED', '待拉取'], ['PULLED', '已拉取'], ['FREED_ON_PIXEL', '已释放'], ['LIVE', 'iOS实况'], ['VIDEO', '仅视频']] as [k, label]}
+                {#each [['ALL', '全部'], ['PREPARING', '预处理'], ['QUEUED', '待拉取'], ['PULLED', '已拉取'], ['FREED_ON_PIXEL', '已释放'], ['LIVE', 'iOS实况'], ['VIDEO', '仅视频']] as [k, label]}
                   <button
                     class:tab-on={batchFilter === k}
                     onclick={() => {
@@ -1258,8 +1457,15 @@
                   </button>
                 {/each}
 
+                <select class="ext-sel mono" bind:value={batchExtFilter} onchange={() => (batchPage = 0)}>
+                  <option value="ALL">全部格式</option>
+                  {#each viewExts as ex}
+                    <option value={ex}>{ex}</option>
+                  {/each}
+                </select>
+
                 <button class="btn-ghost" class:mode-on={selectMode} onclick={toggleSelectMode}>
-                  {selectMode ? `☑ 退出多选 (已选 ${selectedIDs.length})` : '☐ 多选部分Commit'}
+                  {selectMode ? `☑ 退出多选 (${selectedIDs.length})` : '☐ 多选部分Commit'}
                 </button>
                 {#if selectMode}
                   <button class="btn-mini" onclick={selectAllPage}>全选本页</button>
@@ -1299,6 +1505,8 @@
                     <span class="badge-tl live-pill mono">iOS LIVE</span>
                   {:else if item.visibility === 'locked'}
                     <span class="badge-tl lock-pill mono">LOCK</span>
+                  {:else if item.transcode_info}
+                    <span class="badge-tl seq-pill mono">MP4</span>
                   {:else if selectedActiveSeq === 0 && activeBatches.length > 1}
                     <span class="badge-tl seq-pill mono">#{item.batch_seq}</span>
                   {/if}
@@ -1316,7 +1524,7 @@
                   <div class="thumb-meta mono">
                     <span>{item.type === 'VIDEO' ? 'VID' : 'IMG'} {fmtBytes(item.size)}</span>
                     <span class:green={item.state === 'FREED_ON_PIXEL'} class:peach={item.state === 'PULLED'}>
-                      {item.state === 'FREED_ON_PIXEL' ? 'FREED' : item.state === 'PULLED' ? 'PULLED' : 'QUEUE'}
+                      {item.state === 'FREED_ON_PIXEL' ? 'FREED' : item.state === 'PULLED' ? 'PULLED' : item.state === 'PREPARING' ? 'PREP' : 'QUEUE'}
                     </span>
                   </div>
                 </div>
@@ -1362,7 +1570,7 @@
         </div>
       </section>
 
-      <!-- 5. 全链路资产追溯 & 审计 (折叠 + 双层翻页 + 作废清理) -->
+      <!-- 5. 全链路资产追溯 & 审计 -->
       <section class="panel">
         <div class="panel-header">
           <div class="ap-title-row">
@@ -1376,11 +1584,18 @@
               <select bind:value={traceState} onchange={runTrace}>
                 <option value="ALL">全部状态</option>
                 <option value="SYNCED">已同步 (SYNCED)</option>
+                <option value="UNSUPPORTED">不支持 (UNSUPPORTED)</option>
                 <option value="SKIPPED">已跳过 (SKIPPED)</option>
                 <option value="REVERTED">已撤回 (REVERTED)</option>
                 <option value="FREED_ON_PIXEL">已释放 (FREED)</option>
                 <option value="PULLED">已拉取 (PULLED)</option>
                 <option value="QUEUED">队列中 (QUEUED)</option>
+              </select>
+              <select bind:value={traceExt} onchange={runTrace}>
+                <option value="ALL">全部格式</option>
+                {#each (status.format_stats ?? []) as fs (fs.ext)}
+                  <option value={fs.ext}>{fs.ext}</option>
+                {/each}
               </select>
               <input
                 type="text"
@@ -1389,48 +1604,58 @@
                 onkeydown={(e: KeyboardEvent) => e.key === 'Enter' && runTrace()}
               />
               <button class="btn-ghost" onclick={runTrace}>查询</button>
-              {#if traceResults.length > 0}
-                <button class="btn-mini" onclick={() => (traceResults = [])}>清除</button>
+              {#if traceResult}
+                <button class="btn-mini" onclick={() => (traceResult = null)}>清除</button>
               {/if}
             </div>
           {/if}
         </div>
 
         {#if auditExpanded}
-          {#if traceResults.length > 0}
-            <div class="table-wrap" style="margin-bottom:14px;">
-              <table>
-                <thead>
-                  <tr><th>PREVIEW</th><th>BATCH</th><th>FILE / ASSET ID</th><th>STATE</th><th>TIME</th><th style="text-align:right;">ACTION</th></tr>
-                </thead>
-                <tbody class="mono">
-                  {#each traceResults as r (r.row_id)}
-                    <tr>
-                      <td>
-                        <button class="mini-thumb" onclick={() => openPreview(r)}>
-                          <img src={withUser(`/api/assets/${r.id}/thumbnail`)} alt={r.original_name} loading="lazy" />
-                        </button>
-                      </td>
-                      <td>#{r.batch_seq}</td>
-                      <td>
-                        <button class="link-btn" onclick={() => openPreview(r)}>{r.original_name}</button>
-                        {#if r.is_live}<span class="mini-tag live-pill">iOS LIVE</span>{/if}
-                        {#if r.visibility === 'locked'}<span class="mini-tag lock-pill">LOCKED</span>{/if}
-                        <div class="muted" style="font-size:10px;">{r.id}</div>
-                      </td>
-                      <td><span class="state-badge">{r.state}</span></td>
-                      <td>{fmtTime(r.synced_at || r.freed_at || r.pulled_at || r.queued_at)}</td>
-                      <td style="text-align:right;">
-                        <a class="btn-mini link-a" href={`${status.immich_external_url}/photos/${r.id}`} target="_blank" rel="noreferrer">↗ Immich</a>
-                        {#if r.state === 'SKIPPED'}
-                          <button class="btn-mini" disabled={busy} onclick={() => act(`/api/assets/${r.id}/unskip`, `已恢复 ${r.original_name}`)}>恢复同步</button>
-                        {/if}
-                      </td>
-                    </tr>
-                  {/each}
-                </tbody>
-              </table>
+          {#if traceResult}
+            <div class="trace-summary mono">
+              <span><b>共命中 {traceResult.total_count} 项</b> ({fmtBytes(traceResult.total_bytes)}{traceResult.total_count > traceResult.items.length ? ` · 仅展示前 ${traceResult.items.length} 行` : ''})</span>
+              <span class="muted">
+                分布: {(traceResult.by_ext ?? []).map((e) => `${e.ext} ${e.count}`).join(' / ')}
+              </span>
             </div>
+
+            {#if traceResult.items.length > 0}
+              <div class="table-wrap" style="margin-bottom:14px;">
+                <table>
+                  <thead>
+                    <tr><th>PREVIEW</th><th>BATCH</th><th>FILE / ASSET ID</th><th>STATE</th><th>TIME</th><th style="text-align:right;">ACTION</th></tr>
+                  </thead>
+                  <tbody class="mono">
+                    {#each traceResult.items as r (r.row_id)}
+                      <tr>
+                        <td>
+                          <button class="mini-thumb" onclick={() => openPreview(r)}>
+                            <img src={withUser(`/api/assets/${r.id}/thumbnail`)} alt={r.original_name} loading="lazy" />
+                          </button>
+                        </td>
+                        <td>#{r.batch_seq}</td>
+                        <td>
+                          <button class="link-btn" onclick={() => openPreview(r)}>{r.original_name}</button>
+                          {#if r.is_live}<span class="mini-tag live-pill">iOS LIVE</span>{/if}
+                          {#if r.visibility === 'locked'}<span class="mini-tag lock-pill">LOCKED</span>{/if}
+                          {#if r.transcode_info}<div class="muted" style="font-size:10px;">{r.transcode_info}</div>{/if}
+                          <div class="muted" style="font-size:10px;">{r.id}</div>
+                        </td>
+                        <td><span class="state-badge">{r.state}</span></td>
+                        <td>{fmtTime(r.synced_at || r.freed_at || r.pulled_at || r.queued_at)}</td>
+                        <td style="text-align:right;">
+                          <a class="btn-mini link-a" href={`${status.immich_external_url}/photos/${r.id}`} target="_blank" rel="noreferrer">↗ Immich</a>
+                          {#if r.state === 'SKIPPED' || r.state === 'UNSUPPORTED'}
+                            <button class="btn-mini" disabled={busy} onclick={() => act(`/api/assets/${r.id}/unskip`, `已恢复 ${r.original_name}`)}>恢复同步</button>
+                          {/if}
+                        </td>
+                      </tr>
+                    {/each}
+                  </tbody>
+                </table>
+              </div>
+            {/if}
           {/if}
 
           <div class="table-wrap">
@@ -1543,6 +1768,9 @@
 
         <div class="modal-meta mono">
           <div><b>状态:</b> {previewItem.state} (Batch #{previewItem.batch_seq}) · <b>可见性:</b> {previewItem.visibility} · <b>大小:</b> {fmtBytes(previewItem.size)}</div>
+          {#if previewItem.transcode_info}
+            <div><b>处理说明:</b> {previewItem.transcode_info}</div>
+          {/if}
           {#if previewItem.live_video_id}
             <div><b>iOS 实况伴生 MOV ID:</b> {previewItem.live_video_id}</div>
           {/if}
@@ -1557,7 +1785,7 @@
           <a class="btn-primary link-a" href={`${status.immich_external_url}/photos/${previewItem.id}`} target="_blank" rel="noreferrer">
             ↗ 在 Immich 中打开
           </a>
-          {#if previewItem.state === 'SKIPPED'}
+          {#if previewItem.state === 'SKIPPED' || previewItem.state === 'UNSUPPORTED'}
             <button class="btn-ghost" disabled={busy} onclick={() => act(`/api/assets/${previewItem!.id}/unskip`, '已恢复同步')}>恢复同步</button>
           {:else if previewItem.state !== 'SYNCED'}
             <button class="btn-danger" disabled={busy} onclick={() => { act(`/api/assets/${previewItem!.id}/skip`, '已永久跳过'); previewItem = null; }}>永久跳过</button>
@@ -1668,6 +1896,7 @@
   .title { font-weight: 800; letter-spacing: 0.05em; color: var(--text-strong); }
   .tag { background: rgba(234, 118, 203, 0.16); color: var(--pink); border: 1px solid rgba(234, 118, 203, 0.35); padding: 2px 9px; border-radius: 999px; font-size: 11px; font-weight: 700; }
   .live-badge { background: rgba(139, 213, 202, 0.16); color: var(--teal); border: 1px solid var(--teal); padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; }
+  .prep-badge { background: rgba(245, 169, 127, 0.16); color: var(--peach); border: 1px solid var(--peach); padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; }
   .led { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
   .led.active { background: var(--green); box-shadow: 0 0 8px var(--green); }
   .top-actions { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
@@ -1679,6 +1908,11 @@
   .user-tabs button.active, .theme-group button.active, .win-tabs button.active { background: var(--mauve); color: var(--on-accent); opacity: 1; font-weight: 800; box-shadow: 0 1px 4px rgba(0, 0, 0, 0.25); }
 
   .policy-hint { font-size: 11px; text-align: right; margin: -4px 0 8px; }
+  .ff-drawer { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; margin-bottom: 10px; background: var(--well); border: 1px solid var(--border); border-radius: 6px; font-size: 11px; }
+  .ff-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: space-between; }
+  .ext-input { width: 240px; padding: 3px 6px; background: var(--panel); border: 1px solid var(--border); color: var(--text); border-radius: 4px; font-size: 11px; }
+  .proxy-in { width: 170px; padding: 3px 6px; background: var(--panel); border: 1px solid var(--border); color: var(--text); border-radius: 4px; font-size: 11px; }
+
   .active-batch-strip { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 8px; flex-wrap: wrap; }
   .win-bar { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px; flex-wrap: wrap; }
   .custom-win { display: flex; align-items: center; gap: 4px; font-size: 11px; color: var(--muted); }
@@ -1717,6 +1951,7 @@
   .kpi-foot { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 11px; color: var(--muted); }
   .micro-pill { padding: 1px 6px; border-radius: 4px; font-size: 10px; font-weight: 700; }
   .skip-pill { background: rgba(234, 118, 203, 0.16); color: var(--pink); }
+  .unsup-pill { background: rgba(245, 169, 127, 0.22); color: var(--peach); }
 
   .panel-header { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
   .fixed-head { min-height: 22px; }
@@ -1757,6 +1992,20 @@
   .b-well { flex: 1; width: 70%; display: flex; align-items: flex-end; }
   .b-fill { width: 100%; border-radius: 2px 2px 0 0; }
 
+  .format-split { display: grid; grid-template-columns: 1.4fr 1fr; gap: 14px; align-items: stretch; }
+  @media (max-width: 860px) { .format-split { grid-template-columns: 1fr; } }
+  .ext-list { display: flex; flex-direction: column; gap: 6px; justify-content: center; }
+  .ext-row { display: grid; grid-template-columns: 56px 1fr 140px; align-items: center; gap: 8px; font-size: 11px; }
+  .ext-name { font-weight: 700; }
+  .ext-track { height: 8px; background: var(--well); border-radius: 99px; overflow: hidden; border: 1px solid var(--border); }
+  .ext-fill { height: 100%; border-radius: 99px; }
+  .ext-val { text-align: right; color: var(--muted); }
+  .size-bars { display: flex; align-items: stretch; gap: 8px; height: 128px; padding: 8px; background: var(--well); border: 1px solid var(--border); border-radius: 6px; }
+  .s-slot { flex: 1; display: flex; flex-direction: column; align-items: center; }
+  .s-num { font-size: 10px; color: var(--muted); margin-bottom: 4px; }
+  .s-well { flex: 1; width: 55%; max-width: 28px; display: flex; align-items: flex-end; }
+  .s-fill { width: 100%; border-radius: 2px 2px 0 0; }
+
   .css-bars { position: relative; display: flex; align-items: stretch; gap: 4px; height: 128px; padding: 10px 8px 6px; background: var(--well); border: 1px solid var(--border); border-radius: 6px; overflow-x: auto; }
   .grid-lines { position: absolute; inset: 10px 8px 24px; display: flex; flex-direction: column; justify-content: space-between; pointer-events: none; }
   .grid-lines div { border-top: 1px dashed var(--border); opacity: 0.65; }
@@ -1770,7 +2019,7 @@
   .stepper .step-on { color: var(--peach); font-weight: 800; }
   .stepper .sep { opacity: 0.4; }
   .limit-editor { display: flex; align-items: center; gap: 8px; font-size: 11px; color: var(--muted); flex-wrap: wrap; }
-  .limit-editor select, .limit-editor input { padding: 3px 6px; background: var(--well); border: 1px solid var(--border); color: var(--text); border-radius: 4px; font-size: 11px; }
+  .limit-editor select, .limit-editor input, .ext-sel { padding: 3px 6px; background: var(--well); border: 1px solid var(--border); color: var(--text); border-radius: 4px; font-size: 11px; }
   .limit-editor input[type='number'] { width: 56px; }
 
   .batch-bar { display: flex; justify-content: space-between; align-items: center; padding: 10px 12px; background: var(--well); border: 1px solid var(--border); border-radius: 6px; gap: 12px; flex-wrap: wrap; }
@@ -1806,6 +2055,7 @@
   .trace-box { display: flex; gap: 6px; flex-wrap: wrap; }
   .trace-box select, .trace-box input { padding: 4px 8px; background: var(--well); border: 1px solid var(--border); color: var(--text); border-radius: 5px; font-size: 12px; }
   .trace-box input { width: 190px; }
+  .trace-summary { display: flex; justify-content: space-between; align-items: center; padding: 7px 10px; margin-bottom: 10px; background: var(--well); border: 1px solid var(--border); border-radius: 5px; font-size: 11px; flex-wrap: wrap; gap: 8px; }
 
   .banner { padding: 8px 12px; border-radius: 6px; border: 1px solid; font-size: 12px; }
   .banner.err { background: rgba(237, 135, 150, 0.14); border-color: var(--red); color: var(--red); }

@@ -4,6 +4,7 @@ go 1.27.4
 
 require (
 	github.com/pelletier/go-toml/v2 v2.4.3
+	github.com/ulikunitz/xz v0.5.18
 	golang.org/x/net v0.63.0
 	modernc.org/sqlite v1.63.0
 )

@@ -210,6 +210,19 @@ func (f *relayWebDAVFS) OpenFile(ctx context.Context, name string, flag int, _ o
 	if !ok {
 		return nil, os.ErrNotExist
 	}
+
+	if item.CachePath != "" {
+		file, err := os.Open(item.CachePath)
+		if err != nil {
+			return nil, err
+		}
+		return &localCacheStreamFile{
+			file: file,
+			item: item,
+			mgr:  f.mgr,
+		}, nil
+	}
+
 	return &immichStreamFile{
 		ctx:    ctx,
 		item:   item,
@@ -401,6 +414,49 @@ func (s *immichStreamFile) Read(p []byte) (int, error) {
 	s.offset += int64(n)
 	if err == io.EOF || (s.item.Size > 0 && s.offset >= s.item.Size) {
 		s.mgr.MarkPulled(s.item.BatchSeq, s.item.ID)
+	}
+	return n, err
+}
+
+type localCacheStreamFile struct {
+	file       *os.File
+	item       RelayItem
+	mgr        *RelayManager
+	streamOpen bool
+}
+
+func (l *localCacheStreamFile) Close() error {
+	if l.streamOpen {
+		l.mgr.meter.EndStream()
+		l.streamOpen = false
+	}
+	return l.file.Close()
+}
+
+func (l *localCacheStreamFile) Write([]byte) (int, error)          { return 0, os.ErrPermission }
+func (l *localCacheStreamFile) Readdir(int) ([]fs.FileInfo, error) { return nil, os.ErrInvalid }
+func (l *localCacheStreamFile) Stat() (os.FileInfo, error) {
+	return &virtualInfo{
+		id:      l.item.ID,
+		name:    l.item.VirtualName,
+		size:    l.item.Size,
+		modTime: parseModTime(l.item.FileCreatedAt),
+	}, nil
+}
+func (l *localCacheStreamFile) Seek(off int64, whence int) (int64, error) {
+	return l.file.Seek(off, whence)
+}
+func (l *localCacheStreamFile) Read(p []byte) (int, error) {
+	if !l.streamOpen {
+		l.mgr.meter.BeginStream()
+		l.streamOpen = true
+	}
+	n, err := l.file.Read(p)
+	if n > 0 {
+		l.mgr.meter.Record(n)
+	}
+	if err == io.EOF {
+		l.mgr.MarkPulled(l.item.BatchSeq, l.item.ID)
 	}
 	return n, err
 }
