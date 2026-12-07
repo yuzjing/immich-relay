@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -333,11 +334,12 @@ func (t *ToolManager) InstallOrUpdate(ctx context.Context, proxyEnabled *bool, p
 		return err
 	}
 
-	xzr, err := xz.NewReader(resp.Body)
+	xzr, err := (xz.ReaderConfig{DictCap: 512 * 1024 * 1024}).NewReader(resp.Body)
 	if err != nil {
 		t.setLastErr(err.Error())
 		return err
 	}
+	defer debug.FreeOSMemory()
 	tr := tar.NewReader(xzr)
 
 	found := 0
