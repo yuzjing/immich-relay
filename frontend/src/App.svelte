@@ -121,6 +121,7 @@
   let toolProxy = $state('');
   let toolMirror = $state('');
   let toolNetSynced = $state(false);
+  let toolNotice = $state('');
 
   let apDraft = $state<AutopilotConfig>({
     enabled: false, interval_minutes: 360, window_start_hour: 1, window_end_hour: 6,
@@ -486,6 +487,7 @@
       toolProxy = data.proxy_url ?? '';
       toolMirror = data.mirror_url ?? '';
       notice = 'FFmpeg 下载网络配置已保存';
+      toolNotice = notice;
     } catch (e) { errorMsg = e instanceof Error ? e.message : String(e); } finally { busy = false; }
   }
   async function checkLatestFFmpeg() {
@@ -505,6 +507,7 @@
       toolProxy = data.proxy_url ?? '';
       toolMirror = data.mirror_url ?? '';
       notice = `BtbN 最新版: ${data.latest_tag}${data.latest_published_at ? ` (${fmtTime(data.latest_published_at)})` : ''}`;
+      toolNotice = notice;
     } catch (e) { errorMsg = e instanceof Error ? e.message : String(e); } finally { busy = false; }
   }
   function triggerRepair(assetIDs: string[], fromUnsupported = false) {
@@ -900,6 +903,7 @@
               <label class="toggle"><input type="checkbox" bind:checked={transcodeEnabled} disabled={!status.ffmpeg.installed} /><span>高级·全局L2转H.264</span></label>
             </div>
             {#if status.ffmpeg.last_error}<div class="banner err" style="margin:0;">FFmpeg Err: {status.ffmpeg.last_error}</div>{/if}
+            {#if toolNotice}<div class="banner ok" style="margin:0;">{toolNotice}</div>{/if}
           </div>
         {/if}
 
@@ -1183,10 +1187,25 @@
                       </td>
                     </tr>
                     {#if inspectedSeq === b.batch_seq}
+                      {@const restorableIds = inspectedItems.filter((it) => it.state === 'UNSUPPORTED' || it.state === 'SKIPPED').map((it) => it.id)}
                       <tr>
                         <td colspan="7" style="background:var(--well);padding:10px 12px;">
                           <div class="inspect-head">
-                            <span class="muted">Batch #{b.batch_seq} 明细（共 {inspectedItems.length} 项）</span>
+                            <div class="actions">
+                              <span class="muted">Batch #{b.batch_seq} 明细（共 {inspectedItems.length} 项）</span>
+                              {#if restorableIds.length > 0}
+                                <button class="btn-mini" disabled={busy}
+                                  onclick={async () => { await act(`/api/batches/${b.batch_seq}/restore`, (d) => `已恢复 ${d.restored ?? 0} 项回待同步池`); inspectedSeq = null; await inspectBatch(b.batch_seq); }}>
+                                  撤销不支持/跳过 ({restorableIds.length})
+                                </button>
+                                {#if status.ffmpeg.installed}
+                                  <button class="btn-mini btn-primary" disabled={busy}
+                                    onclick={async () => { await triggerRepair(restorableIds, false); inspectedSeq = null; }}>
+                                    重推FFmpeg修复 ({restorableIds.length})
+                                  </button>
+                                {/if}
+                              {/if}
+                            </div>
                             <div class="pager mono">
                               <button class="btn-mini" disabled={inspectPage === 0} onclick={() => inspectPage--}>&lt;</button>
                               <span>{inspectPage + 1}/{inspectTotalPages}</span>

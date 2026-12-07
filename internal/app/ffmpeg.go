@@ -60,6 +60,7 @@ type ToolManager struct {
 	toolsDir   string
 	cacheDir   string
 	installing atomic.Bool
+	verified   atomic.Bool
 	state      FFmpegToolState
 }
 
@@ -97,36 +98,61 @@ func (t *ToolManager) ffmpegPath() string  { return filepath.Join(t.toolsDir, "f
 func (t *ToolManager) ffprobePath() string { return filepath.Join(t.toolsDir, "ffprobe") }
 
 func (t *ToolManager) IsReady() bool {
-	if t.installing.Load() {
-		return false
-	}
-	_, err1 := os.Stat(t.ffmpegPath())
-	_, err2 := os.Stat(t.ffprobePath())
-	return err1 == nil && err2 == nil
+	return !t.installing.Load() && t.verified.Load()
 }
 
 func (t *ToolManager) refreshLocalBinaryState() {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-
-	t.state.ToolsDir = t.toolsDir
-	t.state.CacheDir = t.cacheDir
 	s1, err1 := os.Stat(t.ffmpegPath())
 	s2, err2 := os.Stat(t.ffprobePath())
-	if err1 == nil && err2 == nil {
-		t.state.Installed = true
-		t.state.ToolsBytes = s1.Size() + s2.Size()
-		if t.state.Version == "" {
-			if out, err := exec.Command(t.ffmpegPath(), "-version").Output(); err == nil {
-				line := strings.SplitN(string(out), "\n", 2)[0]
-				t.state.Version = strings.TrimSpace(line)
-			}
-		}
-	} else {
+	if err1 != nil || err2 != nil {
+		t.verified.Store(false)
+		t.mu.Lock()
+		t.state.ToolsDir = t.toolsDir
+		t.state.CacheDir = t.cacheDir
 		t.state.Installed = false
 		t.state.ToolsBytes = 0
 		t.state.Version = ""
+		t.mu.Unlock()
+		return
 	}
+
+	if !t.verified.Load() {
+		verOut, errF := exec.Command(t.ffmpegPath(), "-version").Output()
+		errP := exec.Command(t.ffprobePath(), "-version").Run()
+		if errF != nil || errP != nil {
+			t.verified.Store(false)
+			errMsg := fmt.Sprintf("ffprobe 无法执行: %v", errP)
+			if errF != nil {
+				errMsg = fmt.Sprintf("ffmpeg 无法执行(请确认容器基于 base-debian13 含 glibc): %v", errF)
+			}
+			t.mu.Lock()
+			t.state.ToolsDir = t.toolsDir
+			t.state.CacheDir = t.cacheDir
+			t.state.Installed = false
+			t.state.ToolsBytes = s1.Size() + s2.Size()
+			t.state.Version = ""
+			t.state.LastError = errMsg
+			t.mu.Unlock()
+			return
+		}
+		verLine := strings.TrimSpace(strings.SplitN(string(verOut), "\n", 2)[0])
+		t.verified.Store(true)
+		t.mu.Lock()
+		t.state.ToolsDir = t.toolsDir
+		t.state.CacheDir = t.cacheDir
+		t.state.Installed = true
+		t.state.ToolsBytes = s1.Size() + s2.Size()
+		t.state.Version = verLine
+		t.mu.Unlock()
+		return
+	}
+
+	t.mu.Lock()
+	t.state.ToolsDir = t.toolsDir
+	t.state.CacheDir = t.cacheDir
+	t.state.Installed = true
+	t.state.ToolsBytes = s1.Size() + s2.Size()
+	t.mu.Unlock()
 }
 
 func (t *ToolManager) Snapshot() FFmpegToolState {
@@ -399,6 +425,7 @@ func (t *ToolManager) InstallOrUpdate(ctx context.Context, proxyEnabled *bool, p
 	t.state.LatestPublishedAt = rel.PublishedAt
 	t.state.InstalledAt = nowStr()
 	t.state.LastError = ""
+	t.verified.Store(true)
 	_ = saveFFmpegState(t.db, t.state)
 	t.mu.Unlock()
 	t.refreshLocalBinaryState()
@@ -413,9 +440,11 @@ func (t *ToolManager) setLastErr(msg string) {
 }
 
 func (t *ToolManager) Uninstall() error {
+
 	if t.installing.Load() {
 		return errors.New("正在下载中，请稍后再卸载")
 	}
+	t.verified.Store(false)
 	_ = os.Remove(t.ffmpegPath())
 	_ = os.Remove(t.ffprobePath())
 

@@ -1590,6 +1590,11 @@ func (m *RelayManager) ProcessPreparingOne(ctx context.Context) bool {
 
 	probe, err := m.tools.ProbeFile(ctx, srcPath)
 	if err != nil {
+		m.tools.refreshLocalBinaryState()
+		if !m.tools.IsReady() {
+			slog.Error("FFprobe 不可用，暂停预处理等待恢复", "err", err)
+			return false
+		}
 		m.markPrepUnsupported(ctx, rowID, batchSeq, assetID, err.Error())
 		return true
 	}
@@ -1602,6 +1607,11 @@ func (m *RelayManager) ProcessPreparingOne(ctx context.Context) bool {
 		dstPath := filepath.Join(m.tools.cacheDir, fmt.Sprintf("%d_%s.mp4", rowID, assetID))
 		tagMsg, err := m.tools.TranscodeWithSpec(ctx, srcPath, dstPath, probe, spec)
 		if err != nil {
+			m.tools.refreshLocalBinaryState()
+			if !m.tools.IsReady() {
+				slog.Error("FFmpeg 不可用，暂停修复等待恢复", "err", err)
+				return false
+			}
 			m.markPrepUnsupported(ctx, rowID, batchSeq, assetID, err.Error())
 			return true
 		}
@@ -2597,6 +2607,69 @@ func (m *RelayManager) UnskipAsset(ctx context.Context, assetID, actor string) e
 	insertAudit(m.db, m.slug, "ASSET_UNSKIPPED", actor, 0, assetID, "restored to pending")
 	m.invalidateCache()
 	return nil
+}
+
+func (m *RelayManager) RestoreBatchItems(ctx context.Context, batchSeq int64, actor string) (int, error) {
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+
+	rows, err := m.db.Query(`SELECT row_id, asset_id, state FROM batch_items WHERE user_slug = ? AND batch_seq = ? AND state IN (?, ?)`,
+		m.slug, batchSeq, StateUnsupported, StateSkipped)
+	if err != nil {
+		return 0, err
+	}
+	type itemRef struct {
+		rowID int64
+		id    string
+		state string
+	}
+	var refs []itemRef
+	var unsupIDs, skipIDs []string
+	for rows.Next() {
+		var r itemRef
+		if err := rows.Scan(&r.rowID, &r.id, &r.state); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		refs = append(refs, r)
+		if r.state == StateUnsupported {
+			unsupIDs = append(unsupIDs, r.id)
+		} else {
+			skipIDs = append(skipIDs, r.id)
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	if len(refs) == 0 {
+		return 0, nil
+	}
+
+	if len(unsupIDs) > 0 {
+		_ = m.immich.UntagAssets(ctx, m.unsupportedTag.ID, unsupIDs)
+	}
+	if len(skipIDs) > 0 {
+		_ = m.immich.UntagAssets(ctx, m.skipTag.ID, skipIDs)
+	}
+
+	tx, err := m.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	for _, r := range refs {
+		if _, err := tx.Exec(`UPDATE batch_items SET state = ?, transcode_info = '已撤销标记并恢复待传' WHERE row_id = ?`, StateUnskipped, r.rowID); err != nil {
+			_ = tx.Rollback()
+			return 0, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+
+	insertAudit(m.db, m.slug, "BATCH_ITEMS_RESTORED", actor, batchSeq, "", fmt.Sprintf("restored %d skipped/unsupported items", len(refs)))
+	m.invalidateCache()
+	return len(refs), nil
 }
 
 func (m *RelayManager) ListActiveDAVItems() []RelayItem {
