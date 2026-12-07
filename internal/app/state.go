@@ -42,6 +42,15 @@ const (
 	maxPixelResidentBytes = int64(85) * 1024 * 1024 * 1024
 )
 
+const (
+	relayItemCols = `row_id, batch_seq, asset_id, virtual_name, original_name, media_type,
+		visibility, live_video_id, is_live, force_transcode, origin_row_id, repair_spec, cache_path, transcode_info,
+		size_bytes, file_created_at, state, queued_at, pulled_at, freed_at, synced_at`
+	relayItemColsAliased = `i.row_id, i.batch_seq, i.asset_id, i.virtual_name, i.original_name, i.media_type,
+		i.visibility, i.live_video_id, i.is_live, i.force_transcode, i.origin_row_id, i.repair_spec, i.cache_path, i.transcode_info,
+		i.size_bytes, i.file_created_at, i.state, i.queued_at, i.pulled_at, i.freed_at, i.synced_at`
+)
+
 type RelayLimits struct {
 	Mode                string `json:"mode"`
 	MaxBatchGB          int64  `json:"max_batch_gb"`
@@ -265,6 +274,24 @@ type RelayManager struct {
 	cache          *cachedImmichStats
 }
 
+func scanRelayItem(s interface{ Scan(...any) error }) (RelayItem, error) {
+	var it RelayItem
+	var isLiveInt, forceInt int
+	err := s.Scan(
+		&it.RowID, &it.BatchSeq, &it.ID, &it.VirtualName, &it.OriginalName,
+		&it.Type, &it.Visibility, &it.LiveVideoID, &isLiveInt, &forceInt,
+		&it.OriginRowID, &it.RepairSpec, &it.CachePath, &it.TranscodeInfo,
+		&it.Size, &it.FileCreatedAt, &it.State,
+		&it.QueuedAt, &it.PulledAt, &it.FreedAt, &it.SyncedAt,
+	)
+	if err != nil {
+		return RelayItem{}, err
+	}
+	it.IsLive = isLiveInt != 0
+	it.ForceTranscode = forceInt != 0
+	return it, nil
+}
+
 func InitManagers(ctx context.Context, cfg *config.Config, meter *BandwidthMeter) (map[string]*RelayManager, []*RelayManager, map[string]*RelayManager, *sql.DB, error) {
 	if err := os.MkdirAll(cfg.App.DataDir, 0o755); err != nil {
 		return nil, nil, nil, nil, fmt.Errorf("创建 data_dir 失败: %w", err)
@@ -335,7 +362,7 @@ func newRelayManager(ctx context.Context, db *sql.DB, cfg *config.Config, uCfg c
 		disp = me.Name
 	}
 
-	slog.Info("用户中继实例就绪", "slug", uCfg.Slug, "display", disp, "live_mode", lim.LivePhotoMode)
+	slog.Info("用户中继实例就绪", "slug", uCfg.Slug, "display", disp, "webdav_user", uCfg.WebDAVUser, "live_mode", lim.LivePhotoMode)
 	return &RelayManager{
 		slug:           uCfg.Slug,
 		displayName:    disp,
@@ -549,11 +576,15 @@ func (m *RelayManager) Status(ctx context.Context, forceRefresh bool, window str
 	}
 
 	var prepCount int
-	_ = m.db.QueryRow(`SELECT COUNT(*) FROM batch_items WHERE user_slug = ? AND state = ?`, m.slug, StatePreparing).Scan(&prepCount)
+	if err := m.db.QueryRow(`SELECT COUNT(*) FROM batch_items WHERE user_slug = ? AND state = ?`, m.slug, StatePreparing).Scan(&prepCount); err != nil {
+		slog.Warn("查询预处理数量失败", "user", m.slug, "err", err)
+	}
 
 	var srcDelCount int
 	var srcDelBytes int64
-	_ = m.db.QueryRow(`SELECT COUNT(*), COALESCE(SUM(size_bytes), 0) FROM batch_items WHERE user_slug = ? AND state = ?`, m.slug, StateSourceDeleted).Scan(&srcDelCount, &srcDelBytes)
+	if err := m.db.QueryRow(`SELECT COUNT(*), COALESCE(SUM(size_bytes), 0) FROM batch_items WHERE user_slug = ? AND state = ?`, m.slug, StateSourceDeleted).Scan(&srcDelCount, &srcDelBytes); err != nil {
+		slog.Warn("查询源端清理数量失败", "user", m.slug, "err", err)
+	}
 
 	var ffState FFmpegToolState
 	if m.tools != nil {
@@ -675,11 +706,7 @@ func (m *RelayManager) loadActiveBatches() ([]BatchLease, error) {
 }
 
 func (m *RelayManager) queryBatchItems(batchSeq int64) ([]RelayItem, error) {
-	rows, err := m.db.Query(`
-		SELECT row_id, batch_seq, asset_id, virtual_name, original_name, media_type,
-		       visibility, live_video_id, is_live, force_transcode, origin_row_id, repair_spec, cache_path, transcode_info,
-		       size_bytes, file_created_at, state, queued_at, pulled_at, freed_at, synced_at
-		FROM batch_items WHERE user_slug = ? AND batch_seq = ? ORDER BY row_id ASC`, m.slug, batchSeq)
+	rows, err := m.db.Query(`SELECT `+relayItemCols+` FROM batch_items WHERE user_slug = ? AND batch_seq = ? ORDER BY row_id ASC`, m.slug, batchSeq)
 	if err != nil {
 		return nil, err
 	}
@@ -687,18 +714,10 @@ func (m *RelayManager) queryBatchItems(batchSeq int64) ([]RelayItem, error) {
 
 	items := make([]RelayItem, 0)
 	for rows.Next() {
-		var it RelayItem
-		var isLiveInt, forceInt int
-		if err := rows.Scan(
-			&it.RowID, &it.BatchSeq, &it.ID, &it.VirtualName, &it.OriginalName,
-			&it.Type, &it.Visibility, &it.LiveVideoID, &isLiveInt, &forceInt, &it.OriginRowID, &it.RepairSpec, &it.CachePath, &it.TranscodeInfo,
-			&it.Size, &it.FileCreatedAt, &it.State,
-			&it.QueuedAt, &it.PulledAt, &it.FreedAt, &it.SyncedAt,
-		); err != nil {
+		it, err := scanRelayItem(rows)
+		if err != nil {
 			return nil, err
 		}
-		it.IsLive = isLiveInt != 0
-		it.ForceTranscode = forceInt != 0
 		items = append(items, it)
 	}
 	return items, rows.Err()
@@ -798,6 +817,9 @@ func (m *RelayManager) IsKnownInactiveDAVName(name string) (RelayItem, bool) {
 		WHERE user_slug = ? AND virtual_name = ? AND state IN ('REPAIRED_OUT', 'SOURCE_DELETED', 'SKIPPED', 'UNSUPPORTED')
 		ORDER BY row_id DESC LIMIT 1`, m.slug, name).Scan(&it.ID, &it.VirtualName, &it.FileCreatedAt)
 	if err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
+			slog.Warn("WebDAV 检查历史失活文件失败", "user", m.slug, "name", name, "err", err)
+		}
 		return RelayItem{}, false
 	}
 	return it, true
@@ -864,13 +886,7 @@ func (m *RelayManager) TraceAssets(query, stateFilter, extFilter string, limit i
 	sort.Slice(res.ByExt, func(i, j int) bool { return res.ByExt[i].Count > res.ByExt[j].Count })
 
 	listArgs := append(append([]any(nil), args...), limit)
-	rows, err := m.db.Query(`
-		SELECT row_id, batch_seq, asset_id, virtual_name, original_name, media_type,
-		       visibility, live_video_id, is_live, force_transcode, origin_row_id, repair_spec, cache_path, transcode_info,
-		       size_bytes, file_created_at, state, queued_at, pulled_at, freed_at, synced_at
-		FROM batch_items
-		WHERE `+whereSQL+`
-		ORDER BY row_id DESC LIMIT ?`, listArgs...)
+	rows, err := m.db.Query(`SELECT `+relayItemCols+` FROM batch_items WHERE `+whereSQL+` ORDER BY row_id DESC LIMIT ?`, listArgs...)
 	if err != nil {
 		return res, err
 	}
@@ -878,18 +894,10 @@ func (m *RelayManager) TraceAssets(query, stateFilter, extFilter string, limit i
 
 	res.Items = make([]RelayItem, 0)
 	for rows.Next() {
-		var it RelayItem
-		var isLiveInt, forceInt int
-		if err := rows.Scan(
-			&it.RowID, &it.BatchSeq, &it.ID, &it.VirtualName, &it.OriginalName,
-			&it.Type, &it.Visibility, &it.LiveVideoID, &isLiveInt, &forceInt, &it.OriginRowID, &it.RepairSpec, &it.CachePath, &it.TranscodeInfo,
-			&it.Size, &it.FileCreatedAt, &it.State,
-			&it.QueuedAt, &it.PulledAt, &it.FreedAt, &it.SyncedAt,
-		); err != nil {
+		it, err := scanRelayItem(rows)
+		if err != nil {
 			return res, err
 		}
-		it.IsLive = isLiveInt != 0
-		it.ForceTranscode = forceInt != 0
 		res.Items = append(res.Items, it)
 	}
 	return res, rows.Err()
@@ -1133,7 +1141,9 @@ func (m *RelayManager) NextBatch(ctx context.Context, actor string) (*BatchLease
 
 done:
 	if len(autoUnsupportedIDs) > 0 {
-		if err := m.immich.TagAssets(ctx, m.unsupportedTag.ID, autoUnsupportedIDs); err == nil {
+		if err := m.immich.TagAssets(ctx, m.unsupportedTag.ID, autoUnsupportedIDs); err != nil {
+			slog.Warn("自动标记不支持标签失败", "user", m.slug, "count", len(autoUnsupportedIDs), "err", err)
+		} else {
 			insertAudit(m.db, m.slug, "AUTO_UNSUPPORTED", actor, 0, "", fmt.Sprintf("auto marked %d blocked ext items", len(autoUnsupportedIDs)))
 		}
 	}
@@ -1169,8 +1179,8 @@ done:
 	}
 
 	stmt, err := tx.Prepare(`
-		INSERT INTO batch_items(user_slug, batch_seq, asset_id, virtual_name, original_name, media_type, visibility, live_video_id, is_live, force_transcode, repair_spec, cache_path, transcode_info, size_bytes, file_created_at, state, queued_at)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+		INSERT INTO batch_items(user_slug, batch_seq, asset_id, virtual_name, original_name, media_type, visibility, live_video_id, is_live, force_transcode, origin_row_id, repair_spec, cache_path, transcode_info, size_bytes, file_created_at, state, queued_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
 	if err != nil {
 		_ = tx.Rollback()
 		return nil, err
@@ -1186,7 +1196,7 @@ done:
 		if items[i].ForceTranscode {
 			forceInt = 1
 		}
-		if _, err := stmt.Exec(m.slug, seq, items[i].ID, items[i].VirtualName, items[i].OriginalName, items[i].Type, items[i].Visibility, items[i].LiveVideoID, isLiveInt, forceInt, items[i].RepairSpec, items[i].CachePath, items[i].TranscodeInfo, items[i].Size, items[i].FileCreatedAt, items[i].State, ts); err != nil {
+		if _, err := stmt.Exec(m.slug, seq, items[i].ID, items[i].VirtualName, items[i].OriginalName, items[i].Type, items[i].Visibility, items[i].LiveVideoID, isLiveInt, forceInt, 0, items[i].RepairSpec, items[i].CachePath, items[i].TranscodeInfo, items[i].Size, items[i].FileCreatedAt, items[i].State, ts); err != nil {
 			stmt.Close()
 			_ = tx.Rollback()
 			return nil, err
@@ -1199,6 +1209,7 @@ done:
 
 	insertAudit(m.db, m.slug, "BATCH_CREATED", actor, seq, "", fmt.Sprintf("%d items, %d bytes (%s)", len(items), totalBytes, policyText))
 	m.invalidateCache()
+	slog.Info("已锁定新批次", "user", m.slug, "seq", seq, "items", len(items), "bytes", totalBytes, "actor", actor)
 
 	if hasPreparing && m.notifyPrep != nil {
 		select {
@@ -1216,7 +1227,7 @@ done:
 
 func (m *RelayManager) CreateRepairBatch(ctx context.Context, assetIDs []string, fromUnsupported bool, preset string, customEnabled *bool, customArgs *string, actor string) (*BatchLease, error) {
 	if m.tools == nil || !m.tools.IsReady() {
-		return nil, errors.New("请先在「FFmpeg/高级筛选」面板下载安装 FFmpeg 工具")
+		return nil, errors.New("请先在「FFmpeg/高级设置」面板下载并确认 FFmpeg 就绪")
 	}
 
 	m.mu.RLock()
@@ -1435,10 +1446,14 @@ func (m *RelayManager) CreateRepairBatch(ctx context.Context, assetIDs []string,
 		return nil, fmt.Errorf("打标修复队列失败: %w", err)
 	}
 	if len(untagUnsupIDs) > 0 {
-		_ = m.immich.UntagAssets(opCtx, m.unsupportedTag.ID, untagUnsupIDs)
+		if err := m.immich.UntagAssets(opCtx, m.unsupportedTag.ID, untagUnsupIDs); err != nil {
+			slog.Warn("修复批次摘除 unsupported 标签失败", "user", m.slug, "err", err)
+		}
 	}
 	if len(untagSkipIDs) > 0 {
-		_ = m.immich.UntagAssets(opCtx, m.skipTag.ID, untagSkipIDs)
+		if err := m.immich.UntagAssets(opCtx, m.skipTag.ID, untagSkipIDs); err != nil {
+			slog.Warn("修复批次摘除 skip 标签失败", "user", m.slug, "err", err)
+		}
 	}
 
 	ts := nowStr()
@@ -1449,18 +1464,30 @@ func (m *RelayManager) CreateRepairBatch(ctx context.Context, assetIDs []string,
 
 	for _, s := range seeds {
 		if deletedSet[s.item.ID] && s.oldRowID > 0 {
-			_, _ = tx.Exec(`UPDATE batch_items SET state = ?, cache_path = '' WHERE row_id = ?`, StateSourceDeleted, s.oldRowID)
+			if _, err := tx.Exec(`UPDATE batch_items SET state = ?, cache_path = '' WHERE row_id = ?`, StateSourceDeleted, s.oldRowID); err != nil {
+				_ = tx.Rollback()
+				return nil, err
+			}
 		} else if s.oldRowID > 0 {
-			_, _ = tx.Exec(`UPDATE batch_items SET state = ?, cache_path = '', transcode_info = '已移入修复批次' WHERE row_id = ?`, StateRepairedOut, s.oldRowID)
+			if _, err := tx.Exec(`UPDATE batch_items SET state = ?, cache_path = '', transcode_info = '已移入修复批次' WHERE row_id = ?`, StateRepairedOut, s.oldRowID); err != nil {
+				_ = tx.Rollback()
+				return nil, err
+			}
 		} else if fromUnsupported && !deletedSet[s.item.ID] {
-			_, _ = tx.Exec(`UPDATE batch_items SET state = ? WHERE user_slug = ? AND asset_id = ? AND state = ?`, StateRepairedOut, m.slug, s.item.ID, StateUnsupported)
+			if _, err := tx.Exec(`UPDATE batch_items SET state = ? WHERE user_slug = ? AND asset_id = ? AND state = ?`, StateRepairedOut, m.slug, s.item.ID, StateUnsupported); err != nil {
+				_ = tx.Rollback()
+				return nil, err
+			}
 		}
 	}
 
 	for oldSeq := range touchedOldSeqs {
 		var left int
 		if err := tx.QueryRow(`SELECT COUNT(*) FROM batch_items WHERE batch_seq = ? AND state IN ('PREPARING','QUEUED','PULLED','FREED_ON_PIXEL')`, oldSeq).Scan(&left); err == nil && left == 0 {
-			_, _ = tx.Exec(`UPDATE batches SET status = 'COMMITTED', committed_at = ? WHERE seq = ?`, ts, oldSeq)
+			if _, err := tx.Exec(`UPDATE batches SET status = 'COMMITTED', committed_at = ? WHERE seq = ?`, ts, oldSeq); err != nil {
+				_ = tx.Rollback()
+				return nil, err
+			}
 		}
 	}
 
@@ -1509,6 +1536,7 @@ func (m *RelayManager) CreateRepairBatch(ctx context.Context, assetIDs []string,
 	cleanupCachePaths(oldCachePaths)
 	if seq > 0 {
 		insertAudit(m.db, m.slug, "REPAIR_BATCH_CREATED", actor, seq, "", fmt.Sprintf("queued %d videos (%s)", len(validIDs), policyText))
+		slog.Info("已创建 FFmpeg 修复批次", "user", m.slug, "seq", seq, "items", len(validIDs), "policy", policyText)
 	}
 	if len(deletedSet) > 0 {
 		insertAudit(m.db, m.slug, "RECONCILE_SOURCE_DELETED", actor, 0, "", fmt.Sprintf("detected %d deleted assets during repair setup", len(deletedSet)))
@@ -1553,6 +1581,9 @@ func (m *RelayManager) ProcessPreparingOne(ctx context.Context) bool {
 		WHERE i.user_slug = ? AND b.status = 'ACTIVE' AND i.state = 'PREPARING'
 		ORDER BY i.row_id ASC LIMIT 1`, m.slug).Scan(&rowID, &batchSeq, &assetID, &virtName, &origName, &forceInt, &repairSpec)
 	if err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
+			slog.Error("查询 PREPARING 任务失败", "user", m.slug, "err", err)
+		}
 		return false
 	}
 
@@ -1616,13 +1647,22 @@ func (m *RelayManager) ProcessPreparingOne(ctx context.Context) bool {
 			m.markPrepUnsupported(ctx, rowID, batchSeq, assetID, err.Error())
 			return true
 		}
-		info, _ := os.Stat(dstPath)
+		info, statErr := os.Stat(dstPath)
+		if statErr != nil {
+			m.markPrepUnsupported(ctx, rowID, batchSeq, assetID, "读取转码产物失败: "+statErr.Error())
+			return true
+		}
 		newSize := info.Size()
 		newVirt := strings.TrimSuffix(virtName, filepath.Ext(virtName)) + ".mp4"
 		res, err := m.db.Exec(`UPDATE batch_items SET state = ?, virtual_name = ?, size_bytes = ?, cache_path = ?, transcode_info = ? WHERE row_id = ? AND state = ?`,
 			StateQueued, newVirt, newSize, dstPath, tagMsg, rowID, StatePreparing)
 		if err != nil || rowsAffectedZero(res) {
+			if err != nil {
+				slog.Error("落库修复产物失败", "row_id", rowID, "err", err)
+			}
 			_ = os.Remove(dstPath)
+		} else {
+			slog.Info("FFmpeg 修复转码完成", "user", m.slug, "seq", batchSeq, "file", origName, "new_size", newSize, "info", tagMsg)
 		}
 		m.invalidateCache()
 		return true
@@ -1631,8 +1671,10 @@ func (m *RelayManager) ProcessPreparingOne(ctx context.Context) bool {
 	level := ClassifyVideoLevel(ext, probe)
 	switch level {
 	case 0:
-		_, _ = m.db.Exec(`UPDATE batch_items SET state = ?, transcode_info = ? WHERE row_id = ? AND state = ?`,
-			StateQueued, "Level0: 原生兼容直通", rowID, StatePreparing)
+		if _, err := m.db.Exec(`UPDATE batch_items SET state = ?, transcode_info = ? WHERE row_id = ? AND state = ?`,
+			StateQueued, "Level0: 原生兼容直通", rowID, StatePreparing); err != nil {
+			slog.Error("更新 Level0 状态失败", "row_id", rowID, "err", err)
+		}
 	case 1:
 		if !remuxOn {
 			m.markPrepUnsupported(ctx, rowID, batchSeq, assetID, fmt.Sprintf("Level1(%s %s) 未开启无损换壳开关", probe.VideoCodec, ext))
@@ -1640,6 +1682,11 @@ func (m *RelayManager) ProcessPreparingOne(ctx context.Context) bool {
 		}
 		dstPath := filepath.Join(m.tools.cacheDir, fmt.Sprintf("%d_%s.mp4", rowID, assetID))
 		if err := m.tools.RemuxToMP4(ctx, srcPath, dstPath); err != nil {
+			m.tools.refreshLocalBinaryState()
+			if !m.tools.IsReady() {
+				slog.Error("FFmpeg 不可用，暂停换壳等待恢复", "err", err)
+				return false
+			}
 			m.markPrepUnsupported(ctx, rowID, batchSeq, assetID, err.Error())
 			return true
 		}
@@ -1649,6 +1696,9 @@ func (m *RelayManager) ProcessPreparingOne(ctx context.Context) bool {
 		res, err := m.db.Exec(`UPDATE batch_items SET state = ?, virtual_name = ?, size_bytes = ?, cache_path = ?, transcode_info = ? WHERE row_id = ? AND state = ?`,
 			StateQueued, newVirt, newSize, dstPath, fmt.Sprintf("Level1: %s无损换壳MP4", probe.VideoCodec), rowID, StatePreparing)
 		if err != nil || rowsAffectedZero(res) {
+			if err != nil {
+				slog.Error("落库 Level1 产物失败", "row_id", rowID, "err", err)
+			}
 			_ = os.Remove(dstPath)
 		}
 	default:
@@ -1658,6 +1708,11 @@ func (m *RelayManager) ProcessPreparingOne(ctx context.Context) bool {
 		}
 		dstPath := filepath.Join(m.tools.cacheDir, fmt.Sprintf("%d_%s.mp4", rowID, assetID))
 		if err := m.tools.TranscodeToH264(ctx, srcPath, dstPath, probe); err != nil {
+			m.tools.refreshLocalBinaryState()
+			if !m.tools.IsReady() {
+				slog.Error("FFmpeg 不可用，暂停转码等待恢复", "err", err)
+				return false
+			}
 			m.markPrepUnsupported(ctx, rowID, batchSeq, assetID, err.Error())
 			return true
 		}
@@ -1667,6 +1722,9 @@ func (m *RelayManager) ProcessPreparingOne(ctx context.Context) bool {
 		res, err := m.db.Exec(`UPDATE batch_items SET state = ?, virtual_name = ?, size_bytes = ?, cache_path = ?, transcode_info = ? WHERE row_id = ? AND state = ?`,
 			StateQueued, newVirt, newSize, dstPath, fmt.Sprintf("Level2: %s(%s)->8bit H.264", probe.VideoCodec, probe.PixFmt), rowID, StatePreparing)
 		if err != nil || rowsAffectedZero(res) {
+			if err != nil {
+				slog.Error("落库 Level2 产物失败", "row_id", rowID, "err", err)
+			}
 			_ = os.Remove(dstPath)
 		}
 	}
@@ -1685,13 +1743,22 @@ func rowsAffectedZero(res sql.Result) bool {
 
 func (m *RelayManager) markPrepSourceDeleted(rowID, batchSeq int64, assetID, reason string) {
 	tx, err := m.db.Begin()
-	if err == nil {
-		_, _ = tx.Exec(`UPDATE batch_items SET state = ?, transcode_info = ?, cache_path = '' WHERE row_id = ?`, StateSourceDeleted, reason, rowID)
-		var left int
-		if tx.QueryRow(`SELECT COUNT(*) FROM batch_items WHERE batch_seq = ? AND state IN ('PREPARING','QUEUED','PULLED','FREED_ON_PIXEL')`, batchSeq).Scan(&left) == nil && left == 0 {
-			_, _ = tx.Exec(`UPDATE batches SET status = 'COMMITTED', committed_at = ? WHERE seq = ?`, nowStr(), batchSeq)
-		}
-		_ = tx.Commit()
+	if err != nil {
+		slog.Error("markPrepSourceDeleted 开启事务失败", "err", err)
+		return
+	}
+	if _, err := tx.Exec(`UPDATE batch_items SET state = ?, transcode_info = ?, cache_path = '' WHERE row_id = ?`, StateSourceDeleted, reason, rowID); err != nil {
+		_ = tx.Rollback()
+		slog.Error("markPrepSourceDeleted 更新失败", "err", err)
+		return
+	}
+	var left int
+	if tx.QueryRow(`SELECT COUNT(*) FROM batch_items WHERE batch_seq = ? AND state IN ('PREPARING','QUEUED','PULLED','FREED_ON_PIXEL')`, batchSeq).Scan(&left) == nil && left == 0 {
+		_, _ = tx.Exec(`UPDATE batches SET status = 'COMMITTED', committed_at = ? WHERE seq = ?`, nowStr(), batchSeq)
+	}
+	if err := tx.Commit(); err != nil {
+		slog.Error("markPrepSourceDeleted 提交事务失败", "err", err)
+		return
 	}
 	insertAudit(m.db, m.slug, "ASSET_SOURCE_DELETED", "prepare", batchSeq, assetID, reason)
 	m.invalidateCache()
@@ -1701,18 +1768,32 @@ func (m *RelayManager) markPrepUnsupported(ctx context.Context, rowID, batchSeq 
 	if err := m.immich.TagAssets(ctx, m.unsupportedTag.ID, []string{assetID}); errors.Is(err, plugin.ErrAssetNotFound) {
 		m.markPrepSourceDeleted(rowID, batchSeq, assetID, "源端资产已不存在 (404)")
 		return
+	} else if err != nil {
+		slog.Warn("打标 unsupported 失败", "asset_id", assetID, "err", err)
 	}
-	_ = m.immich.UntagAssets(ctx, m.queuedTag.ID, []string{assetID})
+	if err := m.immich.UntagAssets(ctx, m.queuedTag.ID, []string{assetID}); err != nil {
+		slog.Warn("摘除 queued 标签失败", "asset_id", assetID, "err", err)
+	}
 
 	tx, err := m.db.Begin()
-	if err == nil {
-		_, _ = tx.Exec(`UPDATE batch_items SET state = ?, transcode_info = ? WHERE row_id = ?`, StateUnsupported, reason, rowID)
-		var left int
-		if tx.QueryRow(`SELECT COUNT(*) FROM batch_items WHERE batch_seq = ? AND state IN ('PREPARING','QUEUED','PULLED','FREED_ON_PIXEL')`, batchSeq).Scan(&left) == nil && left == 0 {
-			_, _ = tx.Exec(`UPDATE batches SET status = 'COMMITTED', committed_at = ? WHERE seq = ?`, nowStr(), batchSeq)
-		}
-		_ = tx.Commit()
+	if err != nil {
+		slog.Error("markPrepUnsupported 开启事务失败", "err", err)
+		return
 	}
+	if _, err := tx.Exec(`UPDATE batch_items SET state = ?, transcode_info = ? WHERE row_id = ?`, StateUnsupported, reason, rowID); err != nil {
+		_ = tx.Rollback()
+		slog.Error("markPrepUnsupported 更新失败", "err", err)
+		return
+	}
+	var left int
+	if tx.QueryRow(`SELECT COUNT(*) FROM batch_items WHERE batch_seq = ? AND state IN ('PREPARING','QUEUED','PULLED','FREED_ON_PIXEL')`, batchSeq).Scan(&left) == nil && left == 0 {
+		_, _ = tx.Exec(`UPDATE batches SET status = 'COMMITTED', committed_at = ? WHERE seq = ?`, nowStr(), batchSeq)
+	}
+	if err := tx.Commit(); err != nil {
+		slog.Error("markPrepUnsupported 提交事务失败", "err", err)
+		return
+	}
+	slog.Warn("预处理资产标记为不支持", "user", m.slug, "seq", batchSeq, "asset_id", assetID, "reason", reason)
 	insertAudit(m.db, m.slug, "ASSET_UNSUPPORTED", "prepare", batchSeq, assetID, reason)
 	m.invalidateCache()
 }
@@ -1720,7 +1801,9 @@ func (m *RelayManager) markPrepUnsupported(ctx context.Context, rowID, batchSeq 
 func cleanupCachePaths(paths []string) {
 	for _, p := range paths {
 		if p != "" {
-			_ = os.Remove(p)
+			if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+				slog.Warn("清理本地转码缓存失败", "path", p, "err", err)
+			}
 		}
 	}
 }
@@ -1863,7 +1946,10 @@ func (m *RelayManager) ReconcileActiveAssets(ctx context.Context, actor string) 
 	for seq := range touchedSeqs {
 		var left int
 		if err := tx.QueryRow(`SELECT COUNT(*) FROM batch_items WHERE batch_seq = ? AND state IN ('PREPARING','QUEUED','PULLED','FREED_ON_PIXEL')`, seq).Scan(&left); err == nil && left == 0 {
-			_, _ = tx.Exec(`UPDATE batches SET status = 'COMMITTED', committed_at = ? WHERE seq = ?`, ts, seq)
+			if _, err := tx.Exec(`UPDATE batches SET status = 'COMMITTED', committed_at = ? WHERE seq = ?`, ts, seq); err != nil {
+				_ = tx.Rollback()
+				return 0, err
+			}
 		}
 	}
 	if err := tx.Commit(); err != nil {
@@ -1873,6 +1959,7 @@ func (m *RelayManager) ReconcileActiveAssets(ctx context.Context, actor string) 
 	cleanupCachePaths(cachePaths)
 	insertAudit(m.db, m.slug, "RECONCILE_SOURCE_DELETED", actor, 0, "", fmt.Sprintf("pruned %d deleted/trashed assets", cleaned))
 	m.invalidateCache()
+	slog.Info("核对源端完成", "user", m.slug, "cleaned", cleaned, "actor", actor)
 	return cleaned, nil
 }
 
@@ -1896,7 +1983,6 @@ func (m *RelayManager) CommitBatch(ctx context.Context, batchSeq int64, onlyFree
 		transcodeInfo string
 		cachePath     string
 	}
-
 	var targets []commitTarget
 	remainBySeq := make(map[int64]int)
 
@@ -1907,10 +1993,10 @@ func (m *RelayManager) CommitBatch(ctx context.Context, batchSeq int64, onlyFree
 		for _, it := range b.Items {
 			switch it.State {
 			case StateFreedOnPixel:
-				targets = append(targets, commitTarget{rowID: it.RowID, seq: b.BatchSeq, id: it.ID, cachePath: it.CachePath})
+				targets = append(targets, commitTarget{rowID: it.RowID, seq: b.BatchSeq, id: it.ID, originRowID: it.OriginRowID, transcodeInfo: it.TranscodeInfo, cachePath: it.CachePath})
 			case StatePreparing, StateQueued, StatePulled:
 				if !onlyFreed {
-					targets = append(targets, commitTarget{rowID: it.RowID, seq: b.BatchSeq, id: it.ID, cachePath: it.CachePath})
+					targets = append(targets, commitTarget{rowID: it.RowID, seq: b.BatchSeq, id: it.ID, originRowID: it.OriginRowID, transcodeInfo: it.TranscodeInfo, cachePath: it.CachePath})
 				} else {
 					remainBySeq[b.BatchSeq]++
 				}
@@ -1989,7 +2075,6 @@ func (m *RelayManager) CommitBatch(ctx context.Context, batchSeq int64, onlyFree
 			}
 		}
 	}
-
 	stmtSync.Close()
 	stmtDel.Close()
 
@@ -2018,6 +2103,7 @@ func (m *RelayManager) CommitBatch(ctx context.Context, batchSeq int64, onlyFree
 
 	cleanupCachePaths(cachePaths)
 	m.invalidateCache()
+	slog.Info("批次提交归档完成", "user", m.slug, "committed", len(validIDs), "source_deleted", len(deletedSet), "only_freed", onlyFreed, "actor", actor)
 	return len(validIDs), nil
 }
 
@@ -2051,7 +2137,6 @@ func (m *RelayManager) CommitSelected(ctx context.Context, assetIDs []string, ac
 		transcodeInfo string
 		cachePath     string
 	}
-
 	var targets []commitTarget
 	remainBySeq := make(map[int64]int)
 	touchedSeqs := make(map[int64]struct{})
@@ -2062,7 +2147,7 @@ func (m *RelayManager) CommitSelected(ctx context.Context, assetIDs []string, ac
 				continue
 			}
 			if want[it.ID] {
-				targets = append(targets, commitTarget{rowID: it.RowID, seq: b.BatchSeq, id: it.ID, cachePath: it.CachePath})
+				targets = append(targets, commitTarget{rowID: it.RowID, seq: b.BatchSeq, id: it.ID, originRowID: it.OriginRowID, transcodeInfo: it.TranscodeInfo, cachePath: it.CachePath})
 				touchedSeqs[b.BatchSeq] = struct{}{}
 			} else {
 				remainBySeq[b.BatchSeq]++
@@ -2163,6 +2248,7 @@ func (m *RelayManager) CommitSelected(ctx context.Context, assetIDs []string, ac
 	}
 	cleanupCachePaths(cachePaths)
 	m.invalidateCache()
+	slog.Info("选中资产提交归档完成", "user", m.slug, "committed", len(validIDs), "source_deleted", len(deletedSet))
 	return len(validIDs), nil
 }
 
@@ -2226,7 +2312,9 @@ func (m *RelayManager) MarkUnsupportedAssets(ctx context.Context, assetIDs []str
 		return 0, err
 	}
 	if len(validIDs) > 0 {
-		_ = m.immich.UntagAssets(opCtx, m.queuedTag.ID, validIDs)
+		if err := m.immich.UntagAssets(opCtx, m.queuedTag.ID, validIDs); err != nil {
+			slog.Warn("标记不支持时摘除 queued 标签失败", "user", m.slug, "err", err)
+		}
 	}
 
 	ts := nowStr()
@@ -2261,7 +2349,39 @@ func (m *RelayManager) MarkUnsupportedAssets(ctx context.Context, assetIDs []str
 	}
 	cleanupCachePaths(cachePaths)
 	m.invalidateCache()
+	slog.Info("已标记资产为不支持", "user", m.slug, "count", len(validIDs))
 	return len(validIDs), nil
+}
+
+func (m *RelayManager) restoreOriginRowsInTx(tx *sql.Tx, originRowIDs []int64) error {
+	touchedParentSeqs := make(map[int64]struct{})
+	for _, origID := range originRowIDs {
+		if origID <= 0 {
+			continue
+		}
+		var parentSeq int64
+		var pulledAt string
+		if err := tx.QueryRow(`SELECT batch_seq, pulled_at FROM batch_items WHERE row_id = ?`, origID).Scan(&parentSeq, &pulledAt); err != nil {
+			if !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			continue
+		}
+		restoredState := StateQueued
+		if pulledAt != "" {
+			restoredState = StatePulled
+		}
+		if _, err := tx.Exec(`UPDATE batch_items SET state = ?, transcode_info = '' WHERE row_id = ?`, restoredState, origID); err != nil {
+			return err
+		}
+		touchedParentSeqs[parentSeq] = struct{}{}
+	}
+	for pSeq := range touchedParentSeqs {
+		if _, err := tx.Exec(`UPDATE batches SET status = 'ACTIVE', committed_at = '' WHERE seq = ?`, pSeq); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (m *RelayManager) RollbackBatch(ctx context.Context, batchSeq int64, actor string) (int, error) {
@@ -2289,22 +2409,29 @@ func (m *RelayManager) RollbackBatch(ctx context.Context, batchSeq int64, actor 
 		return 0, errors.New("未找到可回滚的活跃批次")
 	}
 
-	var rollbackIDs []string
+	var untagIDs []string
+	var originRowIDs []int64
 	var cachePaths []string
+	totalItems := 0
 	for _, it := range target.Items {
 		if isActiveState(it.State) {
-			rollbackIDs = append(rollbackIDs, it.ID)
+			totalItems++
+			if it.OriginRowID > 0 {
+				originRowIDs = append(originRowIDs, it.OriginRowID)
+			} else {
+				untagIDs = append(untagIDs, it.ID)
+			}
 			if it.CachePath != "" {
 				cachePaths = append(cachePaths, it.CachePath)
 			}
 		}
 	}
-	if len(rollbackIDs) > 0 {
-		if err := m.immich.UntagAssets(opCtx, m.queuedTag.ID, rollbackIDs); err != nil {
-			deleted := m.probeMissingOrTrashed(opCtx, rollbackIDs)
+	if len(untagIDs) > 0 {
+		if err := m.immich.UntagAssets(opCtx, m.queuedTag.ID, untagIDs); err != nil {
+			deleted := m.probeMissingOrTrashed(opCtx, untagIDs)
 			if len(deleted) > 0 {
 				var valid []string
-				for _, id := range rollbackIDs {
+				for _, id := range untagIDs {
 					if !deleted[id] {
 						valid = append(valid, id)
 					}
@@ -2333,14 +2460,121 @@ func (m *RelayManager) RollbackBatch(ctx context.Context, batchSeq int64, actor 
 		_ = tx.Rollback()
 		return 0, err
 	}
+	if err := m.restoreOriginRowsInTx(tx, originRowIDs); err != nil {
+		_ = tx.Rollback()
+		return 0, err
+	}
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
 
 	cleanupCachePaths(cachePaths)
-	insertAudit(m.db, m.slug, "BATCH_ROLLED_BACK", actor, target.BatchSeq, "", fmt.Sprintf("rolled back %d items", len(rollbackIDs)))
+	insertAudit(m.db, m.slug, "BATCH_ROLLED_BACK", actor, target.BatchSeq, "", fmt.Sprintf("rolled back %d items (restored %d origin rows)", totalItems, len(originRowIDs)))
 	m.invalidateCache()
-	return len(rollbackIDs), nil
+	slog.Info("已回滚批次", "user", m.slug, "seq", target.BatchSeq, "items", totalItems, "restored_origins", len(originRowIDs))
+	return totalItems, nil
+}
+
+func (m *RelayManager) RestoreBatchItems(ctx context.Context, batchSeq int64, actor string) (int, error) {
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+
+	rows, err := m.db.Query(`SELECT row_id, asset_id, state, origin_row_id, cache_path FROM batch_items WHERE user_slug = ? AND batch_seq = ? AND state IN (?, ?)`,
+		m.slug, batchSeq, StateUnsupported, StateSkipped)
+	if err != nil {
+		return 0, err
+	}
+	type itemRef struct {
+		rowID       int64
+		id          string
+		state       string
+		originRowID int64
+		cachePath   string
+	}
+	var refs []itemRef
+	var unsupIDs, skipIDs, requeueIDs []string
+	var originRowIDs []int64
+	var cachePaths []string
+	for rows.Next() {
+		var r itemRef
+		if err := rows.Scan(&r.rowID, &r.id, &r.state, &r.originRowID, &r.cachePath); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		refs = append(refs, r)
+		if r.state == StateUnsupported {
+			unsupIDs = append(unsupIDs, r.id)
+		} else {
+			skipIDs = append(skipIDs, r.id)
+		}
+		if r.originRowID > 0 {
+			originRowIDs = append(originRowIDs, r.originRowID)
+			requeueIDs = append(requeueIDs, r.id)
+		}
+		if r.cachePath != "" {
+			cachePaths = append(cachePaths, r.cachePath)
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	if len(refs) == 0 {
+		return 0, nil
+	}
+
+	if len(unsupIDs) > 0 {
+		if err := m.immich.UntagAssets(ctx, m.unsupportedTag.ID, unsupIDs); err != nil {
+			slog.Warn("批量恢复摘除 unsupported 标签失败", "seq", batchSeq, "err", err)
+		}
+	}
+	if len(skipIDs) > 0 {
+		if err := m.immich.UntagAssets(ctx, m.skipTag.ID, skipIDs); err != nil {
+			slog.Warn("批量恢复摘除 skip 标签失败", "seq", batchSeq, "err", err)
+		}
+	}
+	if len(requeueIDs) > 0 {
+		if err := m.immich.TagAssets(ctx, m.queuedTag.ID, requeueIDs); err != nil {
+			return 0, fmt.Errorf("还原原批次 queued 标签失败: %w", err)
+		}
+	}
+
+	tx, err := m.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	for _, r := range refs {
+		nextSt := StateUnskipped
+		info := "已撤销标记并恢复待传"
+		if r.originRowID > 0 {
+			nextSt = StateRolledBack
+			info = "已撤销修复并还原至原批次"
+		}
+		if _, err := tx.Exec(`UPDATE batch_items SET state = ?, cache_path = '', transcode_info = ? WHERE row_id = ?`, nextSt, info, r.rowID); err != nil {
+			_ = tx.Rollback()
+			return 0, err
+		}
+	}
+	if err := m.restoreOriginRowsInTx(tx, originRowIDs); err != nil {
+		_ = tx.Rollback()
+		return 0, err
+	}
+	var activeOrSynced int
+	if tx.QueryRow(`SELECT COUNT(*) FROM batch_items WHERE batch_seq = ? AND state IN ('PREPARING','QUEUED','PULLED','FREED_ON_PIXEL','SYNCED')`, batchSeq).Scan(&activeOrSynced) == nil && activeOrSynced == 0 {
+		if _, err := tx.Exec(`UPDATE batches SET status = 'ROLLED_BACK' WHERE seq = ?`, batchSeq); err != nil {
+			_ = tx.Rollback()
+			return 0, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+
+	cleanupCachePaths(cachePaths)
+	insertAudit(m.db, m.slug, "BATCH_ITEMS_RESTORED", actor, batchSeq, "", fmt.Sprintf("restored %d items (origin active restored: %d)", len(refs), len(originRowIDs)))
+	m.invalidateCache()
+	slog.Info("已批量撤销跳过/不支持状态", "user", m.slug, "seq", batchSeq, "count", len(refs), "restored_origins", len(originRowIDs))
+	return len(refs), nil
 }
 
 func (m *RelayManager) RevertBatch(ctx context.Context, batchSeq int64, actor string) (int, error) {
@@ -2404,6 +2638,7 @@ func (m *RelayManager) RevertBatch(ctx context.Context, batchSeq int64, actor st
 
 	insertAudit(m.db, m.slug, "BATCH_REVERTED", actor, batchSeq, "", fmt.Sprintf("reverted %d synced items back to pending", len(syncedIDs)))
 	m.invalidateCache()
+	slog.Info("已撤回批次同步标签", "user", m.slug, "seq", batchSeq, "count", len(syncedIDs))
 	return len(syncedIDs), nil
 }
 
@@ -2448,6 +2683,7 @@ func (m *RelayManager) PurgeBatch(batchSeq int64, actor string) error {
 	}
 
 	insertAudit(m.db, m.slug, "BATCH_PURGED", actor, batchSeq, "", fmt.Sprintf("purged %s batch #%d", status, batchSeq))
+	slog.Info("已清理作废批次", "user", m.slug, "seq", batchSeq, "old_status", status)
 	return nil
 }
 
@@ -2461,7 +2697,9 @@ func (m *RelayManager) SkipAsset(ctx context.Context, assetID, actor string) err
 		}
 		return err
 	}
-	_ = m.immich.UntagAssets(ctx, m.queuedTag.ID, []string{assetID})
+	if err := m.immich.UntagAssets(ctx, m.queuedTag.ID, []string{assetID}); err != nil {
+		slog.Warn("跳过单资产时摘除 queued 标签失败", "asset_id", assetID, "err", err)
+	}
 
 	var (
 		batchSeq  int64
@@ -2483,17 +2721,21 @@ func (m *RelayManager) SkipAsset(ctx context.Context, assetID, actor string) err
 		}
 		var left int
 		if tx.QueryRow(`SELECT COUNT(*) FROM batch_items WHERE batch_seq = ? AND state IN ('PREPARING','QUEUED','PULLED','FREED_ON_PIXEL')`, batchSeq).Scan(&left) == nil && left == 0 {
-			_, _ = tx.Exec(`UPDATE batches SET status = 'COMMITTED', committed_at = ? WHERE seq = ?`, nowStr(), batchSeq)
+			if _, err := tx.Exec(`UPDATE batches SET status = 'COMMITTED', committed_at = ? WHERE seq = ?`, nowStr(), batchSeq); err != nil {
+				_ = tx.Rollback()
+				return err
+			}
 		}
 		if err := tx.Commit(); err != nil {
 			return err
 		}
-		if cachePath != "" {
-			_ = os.Remove(cachePath)
-		}
+		cleanupCachePaths([]string{cachePath})
 		insertAudit(m.db, m.slug, "ASSET_SKIPPED", actor, batchSeq, assetID, "marked gphotos-skip")
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return err
 	}
 	m.invalidateCache()
+	slog.Info("已跳过单个资产", "user", m.slug, "asset_id", assetID)
 	return nil
 }
 
@@ -2509,23 +2751,30 @@ func (m *RelayManager) markAssetSourceDeletedByIDLocked(assetID, actor string) e
 		WHERE i.user_slug = ? AND i.asset_id = ? AND b.status = 'ACTIVE' AND i.state IN ('PREPARING','QUEUED','PULLED','FREED_ON_PIXEL')
 		LIMIT 1`, m.slug, assetID).Scan(&rowID, &batchSeq, &cachePath)
 	if err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
 		return nil
 	}
 	tx, err := m.db.Begin()
 	if err != nil {
 		return err
 	}
-	_, _ = tx.Exec(`UPDATE batch_items SET state = ?, cache_path = '', transcode_info = '源端已清理' WHERE row_id = ?`, StateSourceDeleted, rowID)
+	if _, err := tx.Exec(`UPDATE batch_items SET state = ?, cache_path = '', transcode_info = '源端已清理' WHERE row_id = ?`, StateSourceDeleted, rowID); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
 	var left int
 	if tx.QueryRow(`SELECT COUNT(*) FROM batch_items WHERE batch_seq = ? AND state IN ('PREPARING','QUEUED','PULLED','FREED_ON_PIXEL')`, batchSeq).Scan(&left) == nil && left == 0 {
-		_, _ = tx.Exec(`UPDATE batches SET status = 'COMMITTED', committed_at = ? WHERE seq = ?`, nowStr(), batchSeq)
+		if _, err := tx.Exec(`UPDATE batches SET status = 'COMMITTED', committed_at = ? WHERE seq = ?`, nowStr(), batchSeq); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	if cachePath != "" {
-		_ = os.Remove(cachePath)
-	}
+	cleanupCachePaths([]string{cachePath})
 	insertAudit(m.db, m.slug, "ASSET_SOURCE_DELETED", actor, batchSeq, assetID, "source deleted in immich")
 	m.invalidateCache()
 	return nil
@@ -2591,7 +2840,9 @@ func (m *RelayManager) SkipBatchAssets(ctx context.Context, assetIDs []string, a
 		return 0, err
 	}
 	if len(validIDs) > 0 {
-		_ = m.immich.UntagAssets(opCtx, m.queuedTag.ID, validIDs)
+		if err := m.immich.UntagAssets(opCtx, m.queuedTag.ID, validIDs); err != nil {
+			slog.Warn("批量跳过时摘除 queued 标签失败", "user", m.slug, "err", err)
+		}
 	}
 
 	ts := nowStr()
@@ -2626,6 +2877,7 @@ func (m *RelayManager) SkipBatchAssets(ctx context.Context, assetIDs []string, a
 	}
 	cleanupCachePaths(cachePaths)
 	m.invalidateCache()
+	slog.Info("已批量跳过资产", "user", m.slug, "count", len(validIDs))
 	return len(validIDs), nil
 }
 
@@ -2633,151 +2885,96 @@ func (m *RelayManager) UnskipAsset(ctx context.Context, assetID, actor string) e
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
 
-	_ = m.immich.UntagAssets(ctx, m.skipTag.ID, []string{assetID})
-	_ = m.immich.UntagAssets(ctx, m.unsupportedTag.ID, []string{assetID})
-	_, _ = m.db.Exec(`UPDATE batch_items SET state = ? WHERE user_slug = ? AND asset_id = ? AND state IN (?, ?)`, StateUnskipped, m.slug, assetID, StateSkipped, StateUnsupported)
+	if err := m.immich.UntagAssets(ctx, m.skipTag.ID, []string{assetID}); err != nil {
+		slog.Warn("恢复资产时摘除 skip 标签失败", "asset_id", assetID, "err", err)
+	}
+	if err := m.immich.UntagAssets(ctx, m.unsupportedTag.ID, []string{assetID}); err != nil {
+		slog.Warn("恢复资产时摘除 unsupported 标签失败", "asset_id", assetID, "err", err)
+	}
+	if _, err := m.db.Exec(`UPDATE batch_items SET state = ? WHERE user_slug = ? AND asset_id = ? AND state IN (?, ?)`, StateUnskipped, m.slug, assetID, StateSkipped, StateUnsupported); err != nil {
+		return err
+	}
 	insertAudit(m.db, m.slug, "ASSET_UNSKIPPED", actor, 0, assetID, "restored to pending")
 	m.invalidateCache()
+	slog.Info("已恢复跳过/不支持资产回待传池", "user", m.slug, "asset_id", assetID)
 	return nil
-}
-
-func (m *RelayManager) RestoreBatchItems(ctx context.Context, batchSeq int64, actor string) (int, error) {
-	m.opMu.Lock()
-	defer m.opMu.Unlock()
-
-	rows, err := m.db.Query(`SELECT row_id, asset_id, state FROM batch_items WHERE user_slug = ? AND batch_seq = ? AND state IN (?, ?)`,
-		m.slug, batchSeq, StateUnsupported, StateSkipped)
-	if err != nil {
-		return 0, err
-	}
-	type itemRef struct {
-		rowID int64
-		id    string
-		state string
-	}
-	var refs []itemRef
-	var unsupIDs, skipIDs []string
-	for rows.Next() {
-		var r itemRef
-		if err := rows.Scan(&r.rowID, &r.id, &r.state); err != nil {
-			rows.Close()
-			return 0, err
-		}
-		refs = append(refs, r)
-		if r.state == StateUnsupported {
-			unsupIDs = append(unsupIDs, r.id)
-		} else {
-			skipIDs = append(skipIDs, r.id)
-		}
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return 0, err
-	}
-	if len(refs) == 0 {
-		return 0, nil
-	}
-
-	if len(unsupIDs) > 0 {
-		_ = m.immich.UntagAssets(ctx, m.unsupportedTag.ID, unsupIDs)
-	}
-	if len(skipIDs) > 0 {
-		_ = m.immich.UntagAssets(ctx, m.skipTag.ID, skipIDs)
-	}
-
-	tx, err := m.db.Begin()
-	if err != nil {
-		return 0, err
-	}
-	for _, r := range refs {
-		if _, err := tx.Exec(`UPDATE batch_items SET state = ?, transcode_info = '已撤销标记并恢复待传' WHERE row_id = ?`, StateUnskipped, r.rowID); err != nil {
-			_ = tx.Rollback()
-			return 0, err
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		return 0, err
-	}
-
-	insertAudit(m.db, m.slug, "BATCH_ITEMS_RESTORED", actor, batchSeq, "", fmt.Sprintf("restored %d skipped/unsupported items", len(refs)))
-	m.invalidateCache()
-	return len(refs), nil
 }
 
 func (m *RelayManager) ListActiveDAVItems() []RelayItem {
 	rows, err := m.db.Query(`
-		SELECT i.row_id, i.batch_seq, i.asset_id, i.virtual_name, i.original_name, i.media_type,
-		       i.visibility, i.live_video_id, i.is_live, i.force_transcode, i.origin_row_i, i.repair_spec, i.cache_path, i.transcode_info,
-		       i.size_bytes, i.file_created_at, i.state, i.queued_at, i.pulled_at, i.freed_at, i.synced_at
+		SELECT `+relayItemColsAliased+`
 		FROM batch_items i
 		INNER JOIN batches b ON b.seq = i.batch_seq
 		WHERE i.user_slug = ? AND b.status = 'ACTIVE' AND i.state IN ('QUEUED', 'PULLED')
 		ORDER BY i.row_id ASC`, m.slug)
 	if err != nil {
+		slog.Error("WebDAV 查询活跃文件失败", "user", m.slug, "err", err)
 		return nil
 	}
 	defer rows.Close()
 
 	out := make([]RelayItem, 0)
 	for rows.Next() {
-		var it RelayItem
-		var isLiveInt, forceInt int
-		if err := rows.Scan(
-			&it.RowID, &it.BatchSeq, &it.ID, &it.VirtualName, &it.OriginalName,
-			&it.Type, &it.Visibility, &it.LiveVideoID, &isLiveInt, &forceInt, &it.OriginRowID, &it.RepairSpec, &it.CachePath, &it.TranscodeInfo,
-			&it.Size, &it.FileCreatedAt, &it.State,
-			&it.QueuedAt, &it.PulledAt, &it.FreedAt, &it.SyncedAt,
-		); err == nil {
-			it.IsLive = isLiveInt != 0
-			it.ForceTranscode = forceInt != 0
-			out = append(out, it)
+		it, err := scanRelayItem(rows)
+		if err != nil {
+			slog.Error("WebDAV 解析活跃文件失败", "user", m.slug, "err", err)
+			return out
 		}
+		out = append(out, it)
 	}
-	_ = rows.Err()
+	if err := rows.Err(); err != nil {
+		slog.Error("WebDAV 遍历活跃文件异常", "user", m.slug, "err", err)
+	}
 	return out
 }
 
 func (m *RelayManager) FindActiveDAVItem(name string) (RelayItem, bool) {
-	var it RelayItem
-	var isLiveInt, forceInt int
-	err := m.db.QueryRow(`
-		SELECT i.row_id, i.batch_seq, i.asset_id, i.virtual_name, i.original_name, i.media_type,
-		       i.visibility, i.live_video_id, i.is_live, i.force_transcode, i.origin_row_id, i.repair_spec, i.cache_path, i.transcode_info,
-		       i.size_bytes, i.file_created_at, i.state, i.queued_at, i.pulled_at, i.freed_at, i.synced_at
+	row := m.db.QueryRow(`
+		SELECT `+relayItemColsAliased+`
 		FROM batch_items i
 		INNER JOIN batches b ON b.seq = i.batch_seq
 		WHERE i.user_slug = ? AND b.status = 'ACTIVE' AND i.virtual_name = ? AND i.state IN ('QUEUED', 'PULLED')
-		LIMIT 1`, m.slug, name).Scan(
-		&it.RowID, &it.BatchSeq, &it.ID, &it.VirtualName, &it.OriginalName,
-		&it.Type, &it.Visibility, &it.LiveVideoID, &isLiveInt, &forceInt, &it.OriginRowID, &it.RepairSpec, &it.CachePath, &it.TranscodeInfo,
-		&it.Size, &it.FileCreatedAt, &it.State,
-		&it.QueuedAt, &it.PulledAt, &it.FreedAt, &it.SyncedAt,
-	)
+		LIMIT 1`, m.slug, name)
+	it, err := scanRelayItem(row)
 	if err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
+			slog.Error("WebDAV 查找单文件失败", "user", m.slug, "name", name, "err", err)
+		}
 		return RelayItem{}, false
 	}
-	it.IsLive = isLiveInt != 0
-	it.ForceTranscode = forceInt != 0
 	return it, true
 }
 
 func (m *RelayManager) MarkPulled(batchSeq int64, assetID string) {
-	_, _ = m.db.Exec(
+	res, err := m.db.Exec(
 		`UPDATE batch_items SET state = ?, pulled_at = ? WHERE user_slug = ? AND batch_seq = ? AND asset_id = ? AND state = ?`,
 		StatePulled, nowStr(), m.slug, batchSeq, assetID, StateQueued,
 	)
+	if err != nil {
+		slog.Error("WebDAV 标记 PULLED 失败", "user", m.slug, "seq", batchSeq, "asset_id", assetID, "err", err)
+		return
+	}
+	if !rowsAffectedZero(res) {
+		slog.Debug("WebDAV 已拉取至 EOF", "user", m.slug, "seq", batchSeq, "asset_id", assetID)
+	}
 }
 
 func (m *RelayManager) MarkSourceDeletedByRow(rowID, batchSeq int64, assetID, actor string) {
 	tx, err := m.db.Begin()
 	if err != nil {
+		slog.Error("MarkSourceDeletedByRow 开启事务失败", "err", err)
 		return
 	}
 	res, err := tx.Exec(
 		`UPDATE batch_items SET state = ?, cache_path = '', transcode_info = '源端已清理' WHERE row_id = ? AND state IN ('PREPARING','QUEUED','PULLED')`,
 		StateSourceDeleted, rowID,
 	)
-	if err != nil || rowsAffectedZero(res) {
+	if err != nil {
+		_ = tx.Rollback()
+		slog.Error("MarkSourceDeletedByRow 更新失败", "row_id", rowID, "err", err)
+		return
+	}
+	if rowsAffectedZero(res) {
 		_ = tx.Rollback()
 		return
 	}
@@ -2785,10 +2982,13 @@ func (m *RelayManager) MarkSourceDeletedByRow(rowID, batchSeq int64, assetID, ac
 	if tx.QueryRow(`SELECT COUNT(*) FROM batch_items WHERE batch_seq = ? AND state IN ('PREPARING','QUEUED','PULLED','FREED_ON_PIXEL')`, batchSeq).Scan(&left) == nil && left == 0 {
 		_, _ = tx.Exec(`UPDATE batches SET status = 'COMMITTED', committed_at = ? WHERE seq = ?`, nowStr(), batchSeq)
 	}
-	if err := tx.Commit(); err == nil {
-		insertAudit(m.db, m.slug, "ASSET_SOURCE_DELETED", actor, batchSeq, assetID, "detected 404 from immich")
-		m.invalidateCache()
+	if err := tx.Commit(); err != nil {
+		slog.Error("MarkSourceDeletedByRow 提交失败", "row_id", rowID, "err", err)
+		return
 	}
+	insertAudit(m.db, m.slug, "ASSET_SOURCE_DELETED", actor, batchSeq, assetID, "detected 404 from immich")
+	m.invalidateCache()
+	slog.Info("被动检测到源端已删资产", "user", m.slug, "seq", batchSeq, "asset_id", assetID, "actor", actor)
 }
 
 func (m *RelayManager) MarkFreedByDAVName(name string) error {
@@ -2809,6 +3009,7 @@ func (m *RelayManager) MarkFreedByDAVName(name string) error {
 		return os.ErrNotExist
 	}
 	if err != nil {
+		slog.Error("WebDAV DELETE 查询资产失败", "user", m.slug, "name", name, "err", err)
 		return err
 	}
 	if state != StatePulled && state != StateFreedOnPixel {
@@ -2820,6 +3021,7 @@ func (m *RelayManager) MarkFreedByDAVName(name string) error {
 			StateFreedOnPixel, nowStr(), rowID, StatePulled,
 		)
 		if err != nil {
+			slog.Error("WebDAV DELETE 标记 FREED 失败", "row_id", rowID, "err", err)
 			return err
 		}
 		if !rowsAffectedZero(res) {
@@ -2871,7 +3073,9 @@ func (m *RelayManager) RunAutopilotCycle(ctx context.Context, force bool) (strin
 	}
 
 	var msgs []string
-	if cleaned, err := m.ReconcileActiveAssets(ctx, "autopilot"); err == nil && cleaned > 0 {
+	if cleaned, err := m.ReconcileActiveAssets(ctx, "autopilot"); err != nil {
+		slog.Warn("自动巡航核对源端失败", "user", m.slug, "err", err)
+	} else if cleaned > 0 {
 		msgs = append(msgs, fmt.Sprintf("清理源端已删 %d 项", cleaned))
 	}
 
@@ -2886,8 +3090,10 @@ func (m *RelayManager) RunAutopilotCycle(ctx context.Context, force bool) (strin
 	}
 
 	if ap.AutoNextBatch {
-		actives, _ := m.loadActiveBatches()
-		if len(actives) == 0 {
+		actives, err := m.loadActiveBatches()
+		if err != nil {
+			slog.Warn("自动巡航查询活跃批次失败", "user", m.slug, "err", err)
+		} else if len(actives) == 0 {
 			b, err := m.NextBatch(ctx, "autopilot")
 			if err != nil {
 				m.recordAutopilotRun("next batch err: " + err.Error())
@@ -2916,7 +3122,9 @@ func (m *RelayManager) recordAutopilotRun(res string) {
 	defer m.mu.Unlock()
 	m.autopilot.LastRunAt = nowStr()
 	m.autopilot.LastResult = res
-	_ = saveAutopilotConfig(m.db, m.slug, m.autopilot)
+	if err := saveAutopilotConfig(m.db, m.slug, m.autopilot); err != nil {
+		slog.Warn("保存巡航结果失败", "user", m.slug, "err", err)
+	}
 }
 
 func (m *RelayManager) notifyWebhook(event, message string) {
@@ -2937,9 +3145,11 @@ func (m *RelayManager) notifyWebhook(event, message string) {
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := http.DefaultClient.Do(req)
-	if err == nil {
-		resp.Body.Close()
+	if err != nil {
+		slog.Warn("Webhook 通知发送失败", "event", event, "err", err)
+		return
 	}
+	resp.Body.Close()
 }
 
 func inHourWindow(now, start, end int) bool {
