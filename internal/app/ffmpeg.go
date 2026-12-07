@@ -117,13 +117,13 @@ func (t *ToolManager) refreshLocalBinaryState() {
 	}
 
 	if !t.verified.Load() {
-		verOut, errF := exec.Command(t.ffmpegPath(), "-version").Output()
-		errP := exec.Command(t.ffprobePath(), "-version").Run()
+		verOut, errF := exec.Command(t.ffmpegPath(), "-version").CombinedOutput()
+		probeOut, errP := exec.Command(t.ffprobePath(), "-version").CombinedOutput()
 		if errF != nil || errP != nil {
 			t.verified.Store(false)
-			errMsg := fmt.Sprintf("ffprobe 无法执行: %v", errP)
+			errMsg := fmt.Sprintf("ffprobe 无法执行: %v (%s)", errP, strings.TrimSpace(string(probeOut)))
 			if errF != nil {
-				errMsg = fmt.Sprintf("ffmpeg 无法执行(请确认容器基于 base-debian13 含 glibc): %v", errF)
+				errMsg = fmt.Sprintf("ffmpeg 无法执行(请确认容器基于 cc-debian13): %v (%s)", errF, strings.TrimSpace(string(verOut)))
 			}
 			t.mu.Lock()
 			t.state.ToolsDir = t.toolsDir
@@ -143,6 +143,7 @@ func (t *ToolManager) refreshLocalBinaryState() {
 		t.state.Installed = true
 		t.state.ToolsBytes = s1.Size() + s2.Size()
 		t.state.Version = verLine
+		t.state.LastError = ""
 		t.mu.Unlock()
 		return
 	}

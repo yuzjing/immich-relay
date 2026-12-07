@@ -69,6 +69,7 @@ type RelayItem struct {
 	LiveVideoID    string `json:"live_video_id"`
 	IsLive         bool   `json:"is_live"`
 	ForceTranscode bool   `json:"force_transcode"`
+	OriginRowID    int64  `json:"origin_row_id"`
 	RepairSpec     string `json:"repair_spec"`
 	CachePath      string `json:"cache_path"`
 	TranscodeInfo  string `json:"transcode_info"`
@@ -676,7 +677,7 @@ func (m *RelayManager) loadActiveBatches() ([]BatchLease, error) {
 func (m *RelayManager) queryBatchItems(batchSeq int64) ([]RelayItem, error) {
 	rows, err := m.db.Query(`
 		SELECT row_id, batch_seq, asset_id, virtual_name, original_name, media_type,
-		       visibility, live_video_id, is_live, force_transcode, repair_spec, cache_path, transcode_info,
+		       visibility, live_video_id, is_live, force_transcode, origin_row_id, repair_spec, cache_path, transcode_info,
 		       size_bytes, file_created_at, state, queued_at, pulled_at, freed_at, synced_at
 		FROM batch_items WHERE user_slug = ? AND batch_seq = ? ORDER BY row_id ASC`, m.slug, batchSeq)
 	if err != nil {
@@ -690,7 +691,7 @@ func (m *RelayManager) queryBatchItems(batchSeq int64) ([]RelayItem, error) {
 		var isLiveInt, forceInt int
 		if err := rows.Scan(
 			&it.RowID, &it.BatchSeq, &it.ID, &it.VirtualName, &it.OriginalName,
-			&it.Type, &it.Visibility, &it.LiveVideoID, &isLiveInt, &forceInt, &it.RepairSpec, &it.CachePath, &it.TranscodeInfo,
+			&it.Type, &it.Visibility, &it.LiveVideoID, &isLiveInt, &forceInt, &it.OriginRowID, &it.RepairSpec, &it.CachePath, &it.TranscodeInfo,
 			&it.Size, &it.FileCreatedAt, &it.State,
 			&it.QueuedAt, &it.PulledAt, &it.FreedAt, &it.SyncedAt,
 		); err != nil {
@@ -865,7 +866,7 @@ func (m *RelayManager) TraceAssets(query, stateFilter, extFilter string, limit i
 	listArgs := append(append([]any(nil), args...), limit)
 	rows, err := m.db.Query(`
 		SELECT row_id, batch_seq, asset_id, virtual_name, original_name, media_type,
-		       visibility, live_video_id, is_live, force_transcode, repair_spec, cache_path, transcode_info,
+		       visibility, live_video_id, is_live, force_transcode, origin_row_id, repair_spec, cache_path, transcode_info,
 		       size_bytes, file_created_at, state, queued_at, pulled_at, freed_at, synced_at
 		FROM batch_items
 		WHERE `+whereSQL+`
@@ -881,7 +882,7 @@ func (m *RelayManager) TraceAssets(query, stateFilter, extFilter string, limit i
 		var isLiveInt, forceInt int
 		if err := rows.Scan(
 			&it.RowID, &it.BatchSeq, &it.ID, &it.VirtualName, &it.OriginalName,
-			&it.Type, &it.Visibility, &it.LiveVideoID, &isLiveInt, &forceInt, &it.RepairSpec, &it.CachePath, &it.TranscodeInfo,
+			&it.Type, &it.Visibility, &it.LiveVideoID, &isLiveInt, &forceInt, &it.OriginRowID, &it.RepairSpec, &it.CachePath, &it.TranscodeInfo,
 			&it.Size, &it.FileCreatedAt, &it.State,
 			&it.QueuedAt, &it.PulledAt, &it.FreedAt, &it.SyncedAt,
 		); err != nil {
@@ -1477,8 +1478,8 @@ func (m *RelayManager) CreateRepairBatch(ctx context.Context, assetIDs []string,
 		}
 
 		stmt, err := tx.Prepare(`
-			INSERT INTO batch_items(user_slug, batch_seq, asset_id, virtual_name, original_name, media_type, visibility, live_video_id, is_live, force_transcode, repair_spec, cache_path, transcode_info, size_bytes, file_created_at, state, queued_at)
-			VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+			INSERT INTO batch_items(user_slug, batch_seq, asset_id, virtual_name, original_name, media_type, visibility, live_video_id, is_live, force_transcode, origin_row_id, repair_spec, cache_path, transcode_info, size_bytes, file_created_at, state, queued_at)
+			VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
 		if err != nil {
 			_ = tx.Rollback()
 			return nil, err
@@ -1492,7 +1493,7 @@ func (m *RelayManager) CreateRepairBatch(ctx context.Context, assetIDs []string,
 			if it.IsLive {
 				isLiveInt = 1
 			}
-			if _, err := stmt.Exec(m.slug, seq, it.ID, it.VirtualName, it.OriginalName, it.Type, it.Visibility, it.LiveVideoID, isLiveInt, 1, it.RepairSpec, "", it.TranscodeInfo, it.Size, it.FileCreatedAt, StatePreparing, ts); err != nil {
+			if _, err := stmt.Exec(m.slug, seq, it.ID, it.VirtualName, it.OriginalName, it.Type, it.Visibility, it.LiveVideoID, isLiveInt, 1, s.oldRowID, it.RepairSpec, "", it.TranscodeInfo, it.Size, it.FileCreatedAt, StatePreparing, ts); err != nil {
 				stmt.Close()
 				_ = tx.Rollback()
 				return nil, err
@@ -1888,11 +1889,14 @@ func (m *RelayManager) CommitBatch(ctx context.Context, batchSeq int64, onlyFree
 	}
 
 	type commitTarget struct {
-		rowID     int64
-		seq       int64
-		id        string
-		cachePath string
+		rowID         int64
+		seq           int64
+		id            string
+		originRowID   int64
+		transcodeInfo string
+		cachePath     string
 	}
+
 	var targets []commitTarget
 	remainBySeq := make(map[int64]int)
 
@@ -1971,8 +1975,21 @@ func (m *RelayManager) CommitBatch(ctx context.Context, batchSeq int64, onlyFree
 				_ = tx.Rollback()
 				return 0, err
 			}
+			if t.originRowID > 0 {
+				msg := fmt.Sprintf("已由修复批次 #%d 转码上云", t.seq)
+				if t.transcodeInfo != "" {
+					msg += " · " + t.transcodeInfo
+				}
+				if _, err := tx.Exec(`UPDATE batch_items SET transcode_info = ? WHERE row_id = ?`, msg, t.originRowID); err != nil {
+					stmtSync.Close()
+					stmtDel.Close()
+					_ = tx.Rollback()
+					return 0, err
+				}
+			}
 		}
 	}
+
 	stmtSync.Close()
 	stmtDel.Close()
 
@@ -2027,11 +2044,14 @@ func (m *RelayManager) CommitSelected(ctx context.Context, assetIDs []string, ac
 	}
 
 	type commitTarget struct {
-		rowID     int64
-		seq       int64
-		id        string
-		cachePath string
+		rowID         int64
+		seq           int64
+		id            string
+		originRowID   int64
+		transcodeInfo string
+		cachePath     string
 	}
+
 	var targets []commitTarget
 	remainBySeq := make(map[int64]int)
 	touchedSeqs := make(map[int64]struct{})
@@ -2104,6 +2124,18 @@ func (m *RelayManager) CommitSelected(ctx context.Context, assetIDs []string, ac
 				stmtDel.Close()
 				_ = tx.Rollback()
 				return 0, err
+			}
+			if t.originRowID > 0 {
+				msg := fmt.Sprintf("已由修复批次 #%d 转码上云", t.seq)
+				if t.transcodeInfo != "" {
+					msg += " · " + t.transcodeInfo
+				}
+				if _, err := tx.Exec(`UPDATE batch_items SET transcode_info = ? WHERE row_id = ?`, msg, t.originRowID); err != nil {
+					stmtSync.Close()
+					stmtDel.Close()
+					_ = tx.Rollback()
+					return 0, err
+				}
 			}
 		}
 	}
@@ -2675,7 +2707,7 @@ func (m *RelayManager) RestoreBatchItems(ctx context.Context, batchSeq int64, ac
 func (m *RelayManager) ListActiveDAVItems() []RelayItem {
 	rows, err := m.db.Query(`
 		SELECT i.row_id, i.batch_seq, i.asset_id, i.virtual_name, i.original_name, i.media_type,
-		       i.visibility, i.live_video_id, i.is_live, i.force_transcode, i.repair_spec, i.cache_path, i.transcode_info,
+		       i.visibility, i.live_video_id, i.is_live, i.force_transcode, i.origin_row_i, i.repair_spec, i.cache_path, i.transcode_info,
 		       i.size_bytes, i.file_created_at, i.state, i.queued_at, i.pulled_at, i.freed_at, i.synced_at
 		FROM batch_items i
 		INNER JOIN batches b ON b.seq = i.batch_seq
@@ -2692,7 +2724,7 @@ func (m *RelayManager) ListActiveDAVItems() []RelayItem {
 		var isLiveInt, forceInt int
 		if err := rows.Scan(
 			&it.RowID, &it.BatchSeq, &it.ID, &it.VirtualName, &it.OriginalName,
-			&it.Type, &it.Visibility, &it.LiveVideoID, &isLiveInt, &forceInt, &it.RepairSpec, &it.CachePath, &it.TranscodeInfo,
+			&it.Type, &it.Visibility, &it.LiveVideoID, &isLiveInt, &forceInt, &it.OriginRowID, &it.RepairSpec, &it.CachePath, &it.TranscodeInfo,
 			&it.Size, &it.FileCreatedAt, &it.State,
 			&it.QueuedAt, &it.PulledAt, &it.FreedAt, &it.SyncedAt,
 		); err == nil {
@@ -2710,14 +2742,14 @@ func (m *RelayManager) FindActiveDAVItem(name string) (RelayItem, bool) {
 	var isLiveInt, forceInt int
 	err := m.db.QueryRow(`
 		SELECT i.row_id, i.batch_seq, i.asset_id, i.virtual_name, i.original_name, i.media_type,
-		       i.visibility, i.live_video_id, i.is_live, i.force_transcode, i.repair_spec, i.cache_path, i.transcode_info,
+		       i.visibility, i.live_video_id, i.is_live, i.force_transcode, i.origin_row_id, i.repair_spec, i.cache_path, i.transcode_info,
 		       i.size_bytes, i.file_created_at, i.state, i.queued_at, i.pulled_at, i.freed_at, i.synced_at
 		FROM batch_items i
 		INNER JOIN batches b ON b.seq = i.batch_seq
 		WHERE i.user_slug = ? AND b.status = 'ACTIVE' AND i.virtual_name = ? AND i.state IN ('QUEUED', 'PULLED')
 		LIMIT 1`, m.slug, name).Scan(
 		&it.RowID, &it.BatchSeq, &it.ID, &it.VirtualName, &it.OriginalName,
-		&it.Type, &it.Visibility, &it.LiveVideoID, &isLiveInt, &forceInt, &it.RepairSpec, &it.CachePath, &it.TranscodeInfo,
+		&it.Type, &it.Visibility, &it.LiveVideoID, &isLiveInt, &forceInt, &it.OriginRowID, &it.RepairSpec, &it.CachePath, &it.TranscodeInfo,
 		&it.Size, &it.FileCreatedAt, &it.State,
 		&it.QueuedAt, &it.PulledAt, &it.FreedAt, &it.SyncedAt,
 	)

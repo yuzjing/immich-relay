@@ -15,7 +15,7 @@ COPY . .
 COPY --from=web-builder /src/assets/dist ./assets/dist
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/immich-relay ./cmd/immich-relay
 
-FROM gcr.io/distroless/base-debian13:nonroot
+FROM gcr.io/distroless/cc-debian13:nonroot
 WORKDIR /app
 COPY --from=go-builder /out/immich-relay /app/immich-relay
 
