@@ -1,17 +1,22 @@
+// internal/plugin/immich.go
 package plugin
 
 import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 )
+
+var ErrAssetNotFound = errors.New("immich asset not found")
 
 type ImmichClient struct {
 	baseURL string
@@ -23,11 +28,17 @@ func NewImmichClient(baseURL, apiKey string) *ImmichClient {
 	return &ImmichClient{
 		baseURL: strings.TrimRight(baseURL, "/"),
 		apiKey:  apiKey,
+		// 保持 Client.Timeout = 0 以免截断大视频流式拉取；由 Transport 控制建连与响应头超时
 		http: &http.Client{
 			Transport: &http.Transport{
-				MaxIdleConns:        32,
-				MaxIdleConnsPerHost: 16,
-				IdleConnTimeout:     90 * time.Second,
+				DialContext: (&net.Dialer{
+					Timeout:   10 * time.Second,
+					KeepAlive: 30 * time.Second,
+				}).DialContext,
+				ResponseHeaderTimeout: 25 * time.Second,
+				MaxIdleConns:          32,
+				MaxIdleConnsPerHost:   16,
+				IdleConnTimeout:       90 * time.Second,
 			},
 		},
 	}
@@ -70,8 +81,11 @@ type Asset struct {
 
 type AssetDetail struct {
 	ID               string   `json:"id"`
+	OwnerID          string   `json:"ownerId"`
 	Type             string   `json:"type"`
 	Visibility       string   `json:"visibility"`
+	IsTrashed        bool     `json:"isTrashed"`
+	IsOffline        bool     `json:"isOffline"`
 	LivePhotoVideoID *string  `json:"livePhotoVideoId"`
 	OriginalFileName string   `json:"originalFileName"`
 	OriginalPath     string   `json:"originalPath"`
@@ -137,7 +151,17 @@ type searchResponse struct {
 	} `json:"assets"`
 }
 
+func withTimeout(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+	if _, ok := ctx.Deadline(); ok {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, d)
+}
+
 func (c *ImmichClient) doJSON(ctx context.Context, method, path string, reqBody, respOut any) error {
+	reqCtx, cancel := withTimeout(ctx, 45*time.Second)
+	defer cancel()
+
 	var bodyReader io.Reader
 	if reqBody != nil {
 		raw, err := json.Marshal(reqBody)
@@ -147,7 +171,7 @@ func (c *ImmichClient) doJSON(ctx context.Context, method, path string, reqBody,
 		bodyReader = bytes.NewReader(raw)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, bodyReader)
+	req, err := http.NewRequestWithContext(reqCtx, method, c.baseURL+path, bodyReader)
 	if err != nil {
 		return err
 	}
@@ -163,6 +187,10 @@ func (c *ImmichClient) doJSON(ctx context.Context, method, path string, reqBody,
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode == http.StatusNotFound {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		return fmt.Errorf("%w: %s %s (%s)", ErrAssetNotFound, method, path, string(msg))
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return fmt.Errorf("immich %s %s 返回 %d: %s", method, path, resp.StatusCode, string(msg))
@@ -308,6 +336,39 @@ func (c *ImmichClient) StatsPending(ctx context.Context, ownerID string, exclude
 	return c.collectStats(ctx, ownerID, f, includeLocked)
 }
 
+func (c *ImmichClient) ListAssetsByTag(ctx context.Context, ownerID, tagID string) ([]Asset, error) {
+	f := buildBaseFilter("")
+	f.TagIDs = &idsFilter{Any: []string{tagID}}
+	var out []Asset
+	cursor := ""
+	for {
+		req := searchRequest{
+			Cursor:   cursor,
+			Size:     1000,
+			WithExif: true,
+			Filter:   f,
+		}
+		var res searchResponse
+		if err := c.doJSON(ctx, http.MethodPost, "/api/search/metadata", req, &res); err != nil {
+			return nil, err
+		}
+		for _, it := range res.Assets.Items {
+			if ownerID != "" && it.OwnerID != ownerID {
+				continue
+			}
+			if it.IsTrashed || it.IsOffline || it.Visibility == "hidden" {
+				continue
+			}
+			out = append(out, it)
+		}
+		if res.Assets.NextCursor == nil || *res.Assets.NextCursor == "" {
+			break
+		}
+		cursor = *res.Assets.NextCursor
+	}
+	return out, nil
+}
+
 func (c *ImmichClient) SearchPendingChunk(ctx context.Context, excludeTagIDs []string, sinceDate, cursor string, size int) ([]Asset, string, error) {
 	f := buildBaseFilter(sinceDate)
 	f.TagIDs = &idsFilter{None: excludeTagIDs}
@@ -329,7 +390,10 @@ func (c *ImmichClient) SearchPendingChunk(ctx context.Context, excludeTagIDs []s
 }
 
 func (c *ImmichClient) HeadAssetOriginalSize(ctx context.Context, assetID string) (int64, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodHead, fmt.Sprintf("%s/api/assets/%s/original", c.baseURL, assetID), nil)
+	reqCtx, cancel := withTimeout(ctx, 20*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodHead, fmt.Sprintf("%s/api/assets/%s/original", c.baseURL, assetID), nil)
 	if err != nil {
 		return 0, err
 	}
@@ -339,6 +403,9 @@ func (c *ImmichClient) HeadAssetOriginalSize(ctx context.Context, assetID string
 		return 0, err
 	}
 	resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return 0, fmt.Errorf("%w: HEAD %s", ErrAssetNotFound, assetID)
+	}
 	if resp.StatusCode >= 300 {
 		return 0, fmt.Errorf("HEAD original %s 返回 %d", assetID, resp.StatusCode)
 	}
@@ -361,6 +428,10 @@ func (c *ImmichClient) OpenAssetOriginal(ctx context.Context, assetID string, of
 	if err != nil {
 		return nil, err
 	}
+	if resp.StatusCode == http.StatusNotFound {
+		resp.Body.Close()
+		return nil, fmt.Errorf("%w: GET original %s", ErrAssetNotFound, assetID)
+	}
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
 		resp.Body.Close()
 		return nil, fmt.Errorf("下载原片 %s 失败: %d", assetID, resp.StatusCode)
@@ -369,10 +440,13 @@ func (c *ImmichClient) OpenAssetOriginal(ctx context.Context, assetID string, of
 }
 
 func (c *ImmichClient) GetThumbnail(ctx context.Context, assetID, size string) (*http.Response, error) {
+	reqCtx, cancel := withTimeout(ctx, 25*time.Second)
+	defer cancel()
+
 	if size != "preview" {
 		size = "thumbnail"
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%s/api/assets/%s/thumbnail?size=%s", c.baseURL, assetID, size), nil)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, fmt.Sprintf("%s/api/assets/%s/thumbnail?size=%s", c.baseURL, assetID, size), nil)
 	if err != nil {
 		return nil, err
 	}

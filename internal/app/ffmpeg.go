@@ -1,3 +1,4 @@
+// internal/app/ffmpeg.go
 package app
 
 import (
@@ -447,7 +448,7 @@ func (t *ToolManager) ProbeFile(ctx context.Context, filePath string) (*VideoPro
 	return vp, nil
 }
 
-// ClassifyLevel 返回: 0=native直通 | 1=remux无损换壳 | 2=transcode重编码
+// ClassifyVideoLevel 返回: 0=native直通 | 1=remux无损换壳 | 2=transcode重编码
 func ClassifyVideoLevel(ext string, p *VideoProbe) int {
 	ext = strings.ToLower(ext)
 	is8Bit := !strings.Contains(p.PixFmt, "10") && !strings.Contains(p.PixFmt, "12") &&
@@ -470,6 +471,7 @@ func (t *ToolManager) RemuxToMP4(ctx context.Context, srcPath, dstPath string) e
 		"-i", srcPath,
 		"-map", "0:v:0",
 		"-map", "0:a:0?",
+		"-sn", "-dn",
 		"-c", "copy",
 		"-movflags", "+faststart",
 		tmp,
@@ -485,10 +487,10 @@ func (t *ToolManager) TranscodeToH264(ctx context.Context, srcPath, dstPath stri
 	tmp := dstPath + ".tmp.mp4"
 	_ = os.Remove(tmp)
 
-	vf := "format=yuv420p"
+	vf := "scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p"
 	if p.ColorTransfer == "smpte2084" || p.ColorTransfer == "arib-std-b67" {
 		// 10-bit HDR 转 8-bit SDR 色调映射防止发灰
-		vf = "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p"
+		vf = "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p"
 	}
 
 	args := []string{
@@ -496,8 +498,11 @@ func (t *ToolManager) TranscodeToH264(ctx context.Context, srcPath, dstPath stri
 		"-i", srcPath,
 		"-map", "0:v:0",
 		"-map", "0:a:0?",
+		"-sn", "-dn",
+		"-threads", "4",
 		"-vf", vf,
 		"-c:v", "libx264",
+		"-pix_fmt", "yuv420p",
 		"-profile:v", "high",
 		"-level:v", "4.1",
 		"-crf", "18",

@@ -1,3 +1,4 @@
+// internal/app/db.go
 package app
 
 import (
@@ -10,6 +11,10 @@ import (
 	"github.com/yuzjing/immich-relay/internal/config"
 	_ "modernc.org/sqlite"
 )
+
+type dbExecer interface {
+	Exec(query string, args ...any) (sql.Result, error)
+}
 
 const schemaSQL = `
 CREATE TABLE IF NOT EXISTS batches (
@@ -33,6 +38,7 @@ CREATE TABLE IF NOT EXISTS batch_items (
 	visibility      TEXT NOT NULL DEFAULT 'timeline',
 	live_video_id   TEXT NOT NULL DEFAULT '',
 	is_live         INTEGER NOT NULL DEFAULT 0,
+	force_transcode INTEGER NOT NULL DEFAULT 0,
 	cache_path      TEXT NOT NULL DEFAULT '',
 	transcode_info  TEXT NOT NULL DEFAULT '',
 	size_bytes      INTEGER NOT NULL,
@@ -108,6 +114,7 @@ func openRelayDB(dbPath string) (*sql.DB, error) {
 		{"visibility", "TEXT NOT NULL DEFAULT 'timeline'"},
 		{"live_video_id", "TEXT NOT NULL DEFAULT ''"},
 		{"is_live", "INTEGER NOT NULL DEFAULT 0"},
+		{"force_transcode", "INTEGER NOT NULL DEFAULT 0"},
 		{"cache_path", "TEXT NOT NULL DEFAULT ''"},
 		{"transcode_info", "TEXT NOT NULL DEFAULT ''"},
 	} {
@@ -288,12 +295,12 @@ func saveFFmpegState(db *sql.DB, st FFmpegToolState) error {
 	return err
 }
 
-func insertAudit(db *sql.DB, slug, action, actor string, batchSeq int64, assetID, detail string) {
-	_, _ = db.Exec(
+func insertAudit(exec dbExecer, slug, action, actor string, batchSeq int64, assetID, detail string) {
+	_, _ = exec.Exec(
 		`INSERT INTO audit_events(user_slug, created_at, action, actor, batch_seq, asset_id, detail) VALUES(?,?,?,?,?,?,?)`,
 		slug, nowStr(), action, actor, batchSeq, assetID, detail,
 	)
-	_, _ = db.Exec(`
+	_, _ = exec.Exec(`
 		DELETE FROM audit_events
 		WHERE user_slug = ? AND id NOT IN (
 			SELECT id FROM audit_events WHERE user_slug = ? ORDER BY id DESC LIMIT 200

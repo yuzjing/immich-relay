@@ -1,3 +1,4 @@
+// internal/app/app.go
 package app
 
 import (
@@ -57,7 +58,7 @@ func (a *Application) Run(ctx context.Context) error {
 		return ordered[0]
 	}
 
-	// 后台异步预处理 Worker（FFmpeg Level 0/1/2）
+	// 后台异步预处理 Worker（FFmpeg Level 0/1/2 与专属修复）
 	go func() {
 		ticker := time.NewTicker(5 * time.Second)
 		defer ticker.Stop()
@@ -200,6 +201,34 @@ func (a *Application) Run(ctx context.Context) error {
 		batch, err := m.NextBatch(r.Context(), "manual")
 		if err != nil {
 			writeErr(w, http.StatusConflict, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"batch": batch})
+	})
+
+	mux.HandleFunc("POST /api/batch/reconcile", func(w http.ResponseWriter, r *http.Request) {
+		m := resolveMgr(r)
+		cleaned, err := m.ReconcileActiveAssets(r.Context(), "manual")
+		if err != nil {
+			writeErr(w, http.StatusBadGateway, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]int{"cleaned": cleaned})
+	})
+
+	mux.HandleFunc("POST /api/batch/repair", func(w http.ResponseWriter, r *http.Request) {
+		m := resolveMgr(r)
+		var body struct {
+			AssetIDs []string `json:"asset_ids"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		fromUnsup := r.URL.Query().Get("mode") == "unsupported"
+		batch, err := m.CreateRepairBatch(r.Context(), body.AssetIDs, fromUnsup, "manual")
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"batch": batch})

@@ -1,3 +1,4 @@
+// internal/app/metrics.go
 package app
 
 import (

@@ -1,9 +1,11 @@
+// internal/app/webdav.go
 package app
 
 import (
 	"bytes"
 	"context"
 	"crypto/subtle"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -193,6 +195,13 @@ func (f *relayWebDAVFS) OpenFile(ctx context.Context, name string, flag int, _ o
 	if isWrite {
 		if clean != "" {
 			if item, ok := f.mgr.FindActiveDAVItem(clean); ok && item.State == StatePulled {
+				return &discardWriteFile{
+					id:      item.ID,
+					name:    item.VirtualName,
+					modTime: parseModTime(item.FileCreatedAt),
+				}, nil
+			}
+			if item, ok := f.mgr.IsKnownInactiveDAVName(clean); ok {
 				return &discardWriteFile{
 					id:      item.ID,
 					name:    item.VirtualName,
@@ -392,6 +401,10 @@ func (s *immichStreamFile) Read(p []byte) (int, error) {
 	if s.body == nil {
 		resp, err := s.immich.OpenAssetOriginal(s.ctx, s.item.ID, s.offset)
 		if err != nil {
+			if errors.Is(err, plugin.ErrAssetNotFound) {
+				s.mgr.MarkSourceDeletedByRow(s.item.RowID, s.item.BatchSeq, s.item.ID, "webdav")
+				return 0, os.ErrNotExist
+			}
 			return 0, err
 		}
 		if resp.StatusCode == http.StatusOK && s.offset > 0 {
