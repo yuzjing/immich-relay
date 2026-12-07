@@ -39,6 +39,7 @@ CREATE TABLE IF NOT EXISTS batch_items (
 	live_video_id   TEXT NOT NULL DEFAULT '',
 	is_live         INTEGER NOT NULL DEFAULT 0,
 	force_transcode INTEGER NOT NULL DEFAULT 0,
+	repair_spec     TEXT NOT NULL DEFAULT '',
 	cache_path      TEXT NOT NULL DEFAULT '',
 	transcode_info  TEXT NOT NULL DEFAULT '',
 	size_bytes      INTEGER NOT NULL,
@@ -115,6 +116,7 @@ func openRelayDB(dbPath string) (*sql.DB, error) {
 		{"live_video_id", "TEXT NOT NULL DEFAULT ''"},
 		{"is_live", "INTEGER NOT NULL DEFAULT 0"},
 		{"force_transcode", "INTEGER NOT NULL DEFAULT 0"},
+		{"repair_spec", "TEXT NOT NULL DEFAULT ''"},
 		{"cache_path", "TEXT NOT NULL DEFAULT ''"},
 		{"transcode_info", "TEXT NOT NULL DEFAULT ''"},
 	} {
@@ -219,26 +221,22 @@ func saveAutopilotConfig(db *sql.DB, slug string, cfg AutopilotConfig) error {
 
 func loadRelayLimits(db *sql.DB, slug string, def config.RelayConfig) (RelayLimits, error) {
 	lim := RelayLimits{
-		Mode:             def.LimitMode,
-		MaxBatchGB:       def.MaxBatchGB,
-		MaxBatchCount:    def.MaxBatchCount,
-		LivePhotoMode:    def.LivePhotoMode,
-		IncludeLocked:    def.IncludeLocked,
-		ExtFilterEnabled: def.ExtFilterEnabled,
-		BlockedExts:      def.BlockedExts,
-		ExtAction:        def.ExtAction,
-		RemuxEnabled:     def.RemuxEnabled,
-		TranscodeEnabled: def.TranscodeEnabled,
+		Mode:                def.LimitMode,
+		MaxBatchGB:          def.MaxBatchGB,
+		MaxBatchCount:       def.MaxBatchCount,
+		LivePhotoMode:       def.LivePhotoMode,
+		IncludeLocked:       def.IncludeLocked,
+		ExtFilterEnabled:    def.ExtFilterEnabled,
+		BlockedExts:         def.BlockedExts,
+		ExtAction:           def.ExtAction,
+		RemuxEnabled:        def.RemuxEnabled,
+		TranscodeEnabled:    def.TranscodeEnabled,
+		RepairPreset:        def.RepairPreset,
+		RepairCustomEnabled: def.RepairCustomEnabled,
+		RepairCustomArgs:    def.RepairCustomArgs,
 	}
-	if lim.Mode == "" {
-		lim.Mode = "size"
-	}
-	if lim.LivePhotoMode == "" {
-		lim.LivePhotoMode = "still_only"
-	}
-	if lim.ExtAction == "" {
-		lim.ExtAction = "skip"
-	}
+	normalizeRelayLimits(&lim)
+
 	var raw string
 	err := db.QueryRow(`SELECT value FROM settings WHERE key = ?`, "limits:"+slug).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -250,16 +248,23 @@ func loadRelayLimits(db *sql.DB, slug string, def config.RelayConfig) (RelayLimi
 	if err := json.Unmarshal([]byte(raw), &lim); err != nil {
 		return lim, err
 	}
-	if lim.Mode == "" {
+	normalizeRelayLimits(&lim)
+	return lim, nil
+}
+
+func normalizeRelayLimits(lim *RelayLimits) {
+	if lim.Mode != "size" && lim.Mode != "count" && lim.Mode != "both" {
 		lim.Mode = "size"
 	}
-	if lim.LivePhotoMode == "" {
+	if lim.LivePhotoMode != "skip_live" && lim.LivePhotoMode != "still_only" && lim.LivePhotoMode != "pair" {
 		lim.LivePhotoMode = "still_only"
 	}
-	if lim.ExtAction == "" {
+	if lim.ExtAction != "skip" && lim.ExtAction != "mark_unsupported" {
 		lim.ExtAction = "skip"
 	}
-	return lim, nil
+	if lim.RepairPreset != "h264_8bit" && lim.RepairPreset != "hevc_10bit" && lim.RepairPreset != "remux_mp4" {
+		lim.RepairPreset = "h264_8bit"
+	}
 }
 
 func saveRelayLimits(db *sql.DB, slug string, lim RelayLimits) error {
@@ -274,15 +279,18 @@ func saveRelayLimits(db *sql.DB, slug string, lim RelayLimits) error {
 	return err
 }
 
-func loadFFmpegState(db *sql.DB, defProxy string) FFmpegToolState {
-	st := FFmpegToolState{ProxyURL: defProxy}
+func loadFFmpegState(db *sql.DB, defProxyEnabled bool, defProxy, defMirror string) FFmpegToolState {
 	var raw string
-	if err := db.QueryRow(`SELECT value FROM settings WHERE key = 'global:ffmpeg_tools'`).Scan(&raw); err == nil {
-		_ = json.Unmarshal([]byte(raw), &st)
+	err := db.QueryRow(`SELECT value FROM settings WHERE key = 'global:ffmpeg_tools'`).Scan(&raw)
+	if err != nil {
+		return FFmpegToolState{
+			ProxyEnabled: defProxyEnabled,
+			ProxyURL:     defProxy,
+			MirrorURL:    defMirror,
+		}
 	}
-	if st.ProxyURL == "" {
-		st.ProxyURL = defProxy
-	}
+	var st FFmpegToolState
+	_ = json.Unmarshal([]byte(raw), &st)
 	return st
 }
 

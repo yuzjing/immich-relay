@@ -32,7 +32,7 @@ func (a *Application) Run(ctx context.Context) error {
 	}
 	defer db.Close()
 
-	tools, err := NewToolManager(a.cfg.App.DataDir, a.cfg.App.ToolsProxy, db)
+	tools, err := NewToolManager(a.cfg.App.DataDir, a.cfg.App.CacheDir, a.cfg.App.ToolsDir, a.cfg.App.ToolsProxyEnabled, a.cfg.App.ToolsProxy, a.cfg.App.ToolsMirror, db)
 	if err != nil {
 		return err
 	}
@@ -219,14 +219,17 @@ func (a *Application) Run(ctx context.Context) error {
 	mux.HandleFunc("POST /api/batch/repair", func(w http.ResponseWriter, r *http.Request) {
 		m := resolveMgr(r)
 		var body struct {
-			AssetIDs []string `json:"asset_ids"`
+			AssetIDs      []string `json:"asset_ids"`
+			Preset        string   `json:"preset"`
+			CustomEnabled *bool    `json:"custom_enabled"`
+			CustomArgs    *string  `json:"custom_args"`
 		}
 		if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
 			writeErr(w, http.StatusBadRequest, err)
 			return
 		}
 		fromUnsup := r.URL.Query().Get("mode") == "unsupported"
-		batch, err := m.CreateRepairBatch(r.Context(), body.AssetIDs, fromUnsup, "manual")
+		batch, err := m.CreateRepairBatch(r.Context(), body.AssetIDs, fromUnsup, body.Preset, body.CustomEnabled, body.CustomArgs, "manual")
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, err)
 			return
@@ -458,7 +461,15 @@ func (a *Application) Run(ctx context.Context) error {
 
 	mux.HandleFunc("GET /api/tools/ffmpeg", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Get("check") == "1" {
-			st, err := tools.CheckLatest(r.Context(), r.URL.Query().Get("proxy"))
+			q := r.URL.Query()
+			var pe *bool
+			if q.Has("proxy_enabled") {
+				if b, err := strconv.ParseBool(q.Get("proxy_enabled")); err == nil {
+					pe = &b
+				}
+			}
+			saveNet := pe != nil || q.Has("proxy") || q.Has("mirror")
+			st, err := tools.CheckLatest(r.Context(), pe, q.Get("proxy"), q.Get("mirror"), saveNet)
 			if err != nil {
 				writeErr(w, http.StatusBadGateway, err)
 				return
@@ -469,16 +480,42 @@ func (a *Application) Run(ctx context.Context) error {
 		writeJSON(w, http.StatusOK, tools.Snapshot())
 	})
 
+	mux.HandleFunc("POST /api/tools/ffmpeg/network", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			ProxyEnabled bool   `json:"proxy_enabled"`
+			ProxyURL     string `json:"proxy_url"`
+			MirrorURL    string `json:"mirror_url"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, tools.UpdateNetworkSettings(&body.ProxyEnabled, body.ProxyURL, body.MirrorURL))
+	})
+
 	mux.HandleFunc("POST /api/tools/ffmpeg/install", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			ProxyURL string `json:"proxy_url"`
+			ProxyEnabled *bool   `json:"proxy_enabled"`
+			ProxyURL     *string `json:"proxy_url"`
+			MirrorURL    *string `json:"mirror_url"`
 		}
 		_ = json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body)
-		go func(proxy string) {
-			if err := tools.InstallOrUpdate(context.Background(), proxy); err != nil {
+		saveNet := body.ProxyEnabled != nil || body.ProxyURL != nil || body.MirrorURL != nil
+		var p, m string
+		if body.ProxyURL != nil {
+			p = *body.ProxyURL
+		}
+		if body.MirrorURL != nil {
+			m = *body.MirrorURL
+		}
+		if saveNet {
+			tools.UpdateNetworkSettings(body.ProxyEnabled, p, m)
+		}
+		go func(pe *bool, proxy, mirror string, save bool) {
+			if err := tools.InstallOrUpdate(context.Background(), pe, proxy, mirror, save); err != nil {
 				slog.Error("FFmpeg 安装/更新失败", "err", err)
 			}
-		}(body.ProxyURL)
+		}(body.ProxyEnabled, p, m, saveNet)
 		writeJSON(w, http.StatusAccepted, map[string]string{"status": "installing"})
 	})
 

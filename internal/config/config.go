@@ -12,11 +12,15 @@ import (
 )
 
 type AppConfig struct {
-	Name       string `toml:"name"`
-	Env        string `toml:"env"`
-	Debug      bool   `toml:"debug"`
-	DataDir    string `toml:"data_dir"`
-	ToolsProxy string `toml:"tools_proxy"`
+	Name              string `toml:"name"`
+	Env               string `toml:"env"`
+	Debug             bool   `toml:"debug"`
+	DataDir           string `toml:"data_dir"`
+	CacheDir          string `toml:"cache_dir"`
+	ToolsDir          string `toml:"tools_dir"`
+	ToolsProxyEnabled bool   `toml:"tools_proxy_enabled"`
+	ToolsProxy        string `toml:"tools_proxy"`
+	ToolsMirror       string `toml:"tools_mirror"`
 }
 
 type ServerConfig struct {
@@ -36,21 +40,24 @@ type ImmichConfig struct {
 }
 
 type RelayConfig struct {
-	QueuedTag        string `toml:"queued_tag"`
-	SyncedTag        string `toml:"synced_tag"`
-	SkipTag          string `toml:"skip_tag"`
-	UnsupportedTag   string `toml:"unsupported_tag"`
-	LimitMode        string `toml:"limit_mode"`
-	MaxBatchGB       int64  `toml:"max_batch_gb"`
-	MaxBatchCount    int    `toml:"max_batch_count"`
-	LivePhotoMode    string `toml:"live_photo_mode"`
-	IncludeLocked    bool   `toml:"include_locked"`
-	ExtFilterEnabled bool   `toml:"ext_filter_enabled"`
-	BlockedExts      string `toml:"blocked_exts"`
-	ExtAction        string `toml:"ext_action"`
-	RemuxEnabled     bool   `toml:"remux_enabled"`
-	TranscodeEnabled bool   `toml:"transcode_enabled"`
-	SinceDate        string `toml:"since_date"`
+	QueuedTag           string `toml:"queued_tag"`
+	SyncedTag           string `toml:"synced_tag"`
+	SkipTag             string `toml:"skip_tag"`
+	UnsupportedTag      string `toml:"unsupported_tag"`
+	LimitMode           string `toml:"limit_mode"`
+	MaxBatchGB          int64  `toml:"max_batch_gb"`
+	MaxBatchCount       int    `toml:"max_batch_count"`
+	LivePhotoMode       string `toml:"live_photo_mode"`
+	IncludeLocked       bool   `toml:"include_locked"`
+	ExtFilterEnabled    bool   `toml:"ext_filter_enabled"`
+	BlockedExts         string `toml:"blocked_exts"`
+	ExtAction           string `toml:"ext_action"`
+	RemuxEnabled        bool   `toml:"remux_enabled"`
+	TranscodeEnabled    bool   `toml:"transcode_enabled"`
+	RepairPreset        string `toml:"repair_preset"`
+	RepairCustomEnabled bool   `toml:"repair_custom_enabled"`
+	RepairCustomArgs    string `toml:"repair_custom_args"`
+	SinceDate           string `toml:"since_date"`
 }
 
 type WebDAVConfig struct {
@@ -106,6 +113,7 @@ func defaultConfig() Config {
 			ExtAction:        "skip",
 			RemuxEnabled:     false,
 			TranscodeEnabled: false,
+			RepairPreset:     "h264_8bit",
 		},
 		WebDAV: WebDAVConfig{Prefix: "/dav", Username: "pixel"},
 	}
@@ -183,7 +191,10 @@ func applyEnv(cfg *Config) {
 	setStr("APP_NAME", &cfg.App.Name)
 	setStr("APP_ENV", &cfg.App.Env)
 	setStr("DATA_DIR", &cfg.App.DataDir)
+	setStr("CACHE_DIR", &cfg.App.CacheDir)
+	setStr("TOOLS_DIR", &cfg.App.ToolsDir)
 	setStr("TOOLS_PROXY", &cfg.App.ToolsProxy)
+	setStr("TOOLS_MIRROR", &cfg.App.ToolsMirror)
 	setStr("LISTEN", &cfg.Server.Listen)
 	setStr("LOG_LEVEL", &cfg.Log.Level)
 	setStr("LOG_FORMAT", &cfg.Log.Format)
@@ -198,6 +209,8 @@ func applyEnv(cfg *Config) {
 	setStr("RELAY_LIVE_PHOTO_MODE", &cfg.Relay.LivePhotoMode)
 	setStr("RELAY_BLOCKED_EXTS", &cfg.Relay.BlockedExts)
 	setStr("RELAY_EXT_ACTION", &cfg.Relay.ExtAction)
+	setStr("RELAY_REPAIR_PRESET", &cfg.Relay.RepairPreset)
+	setStr("RELAY_REPAIR_CUSTOM_ARGS", &cfg.Relay.RepairCustomArgs)
 	setStr("RELAY_SINCE_DATE", &cfg.Relay.SinceDate)
 	setStr("WEBDAV_PREFIX", &cfg.WebDAV.Prefix)
 	setStr("WEBDAV_USER", &cfg.WebDAV.Username)
@@ -212,11 +225,13 @@ func applyEnv(cfg *Config) {
 		}
 	}
 	setBool("APP_DEBUG", &cfg.App.Debug)
+	setBool("TOOLS_PROXY_ENABLED", &cfg.App.ToolsProxyEnabled)
 	setBool("METRICS_ENABLED", &cfg.Server.MetricsEnabled)
 	setBool("RELAY_INCLUDE_LOCKED", &cfg.Relay.IncludeLocked)
 	setBool("RELAY_EXT_FILTER_ENABLED", &cfg.Relay.ExtFilterEnabled)
 	setBool("RELAY_REMUX_ENABLED", &cfg.Relay.RemuxEnabled)
 	setBool("RELAY_TRANSCODE_ENABLED", &cfg.Relay.TranscodeEnabled)
+	setBool("RELAY_REPAIR_CUSTOM_ENABLED", &cfg.Relay.RepairCustomEnabled)
 
 	if v := os.Getenv("RELAY_MAX_BATCH_GB"); v != "" {
 		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {

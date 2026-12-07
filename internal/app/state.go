@@ -43,16 +43,19 @@ const (
 )
 
 type RelayLimits struct {
-	Mode             string `json:"mode"`
-	MaxBatchGB       int64  `json:"max_batch_gb"`
-	MaxBatchCount    int    `json:"max_batch_count"`
-	LivePhotoMode    string `json:"live_photo_mode"`
-	IncludeLocked    bool   `json:"include_locked"`
-	ExtFilterEnabled bool   `json:"ext_filter_enabled"`
-	BlockedExts      string `json:"blocked_exts"`
-	ExtAction        string `json:"ext_action"`
-	RemuxEnabled     bool   `json:"remux_enabled"`
-	TranscodeEnabled bool   `json:"transcode_enabled"`
+	Mode                string `json:"mode"`
+	MaxBatchGB          int64  `json:"max_batch_gb"`
+	MaxBatchCount       int    `json:"max_batch_count"`
+	LivePhotoMode       string `json:"live_photo_mode"`
+	IncludeLocked       bool   `json:"include_locked"`
+	ExtFilterEnabled    bool   `json:"ext_filter_enabled"`
+	BlockedExts         string `json:"blocked_exts"`
+	ExtAction           string `json:"ext_action"`
+	RemuxEnabled        bool   `json:"remux_enabled"`
+	TranscodeEnabled    bool   `json:"transcode_enabled"`
+	RepairPreset        string `json:"repair_preset"`
+	RepairCustomEnabled bool   `json:"repair_custom_enabled"`
+	RepairCustomArgs    string `json:"repair_custom_args"`
 }
 
 type RelayItem struct {
@@ -66,6 +69,7 @@ type RelayItem struct {
 	LiveVideoID    string `json:"live_video_id"`
 	IsLive         bool   `json:"is_live"`
 	ForceTranscode bool   `json:"force_transcode"`
+	RepairSpec     string `json:"repair_spec"`
 	CachePath      string `json:"cache_path"`
 	TranscodeInfo  string `json:"transcode_info"`
 	Size           int64  `json:"size"`
@@ -157,50 +161,53 @@ type TraceResult struct {
 }
 
 type StatusSnapshot struct {
-	UserSlug           string            `json:"user_slug"`
-	UserName           string            `json:"user_name"`
-	ImmichExternalURL  string            `json:"immich_external_url"`
-	QueuedCount        int               `json:"queued_count"`
-	SyncedCount        int               `json:"synced_count"`
-	PendingCount       int               `json:"pending_count"`
-	SyncedLiveCount    int               `json:"synced_live_count"`
-	LivePendingCount   int               `json:"live_pending_count"`
-	LockedPendingCount int               `json:"locked_pending_count"`
-	SkippedCount       int               `json:"skipped_count"`
-	UnsupportedCount   int               `json:"unsupported_count"`
-	SourceDeletedCount int               `json:"source_deleted_count"`
-	PreparingCount     int               `json:"preparing_count"`
-	SyncedBytes        int64             `json:"synced_bytes"`
-	QueuedBytes        int64             `json:"queued_bytes"`
-	PendingBytes       int64             `json:"pending_bytes"`
-	UnsupportedBytes   int64             `json:"unsupported_bytes"`
-	SourceDeletedBytes int64             `json:"source_deleted_bytes"`
-	ResidentCapGB      int64             `json:"resident_cap_gb"`
-	LimitMode          string            `json:"limit_mode"`
-	MaxBatchGB         int64             `json:"max_batch_gb"`
-	MaxBatchCount      int               `json:"max_batch_count"`
-	LivePhotoMode      string            `json:"live_photo_mode"`
-	IncludeLocked      bool              `json:"include_locked"`
-	ExtFilterEnabled   bool              `json:"ext_filter_enabled"`
-	BlockedExts        string            `json:"blocked_exts"`
-	ExtAction          string            `json:"ext_action"`
-	RemuxEnabled       bool              `json:"remux_enabled"`
-	TranscodeEnabled   bool              `json:"transcode_enabled"`
-	WebDAVPrefix       string            `json:"webdav_prefix"`
-	WebDAVEnabled      bool              `json:"webdav_enabled"`
-	MetricsEnabled     bool              `json:"metrics_enabled"`
-	StatsCachedAt      time.Time         `json:"stats_cached_at"`
-	Media              MediaTelemetry    `json:"media"`
-	Yearly             []YearTelemetry   `json:"yearly"`
-	FormatStats        []plugin.ExtStat  `json:"format_stats"`
-	SizeBuckets        []SizeBucketStat  `json:"size_buckets"`
-	Daily              []DailyThroughput `json:"daily"`
-	Live               LiveMetrics       `json:"live"`
-	FFmpeg             FFmpegToolState   `json:"ffmpeg"`
-	Autopilot          AutopilotConfig   `json:"autopilot"`
-	ActiveBatches      []BatchLease      `json:"active_batches"`
-	Batches            []BatchSummary    `json:"batches"`
-	RecentEvents       []AuditEvent      `json:"recent_events"`
+	UserSlug            string            `json:"user_slug"`
+	UserName            string            `json:"user_name"`
+	ImmichExternalURL   string            `json:"immich_external_url"`
+	QueuedCount         int               `json:"queued_count"`
+	SyncedCount         int               `json:"synced_count"`
+	PendingCount        int               `json:"pending_count"`
+	SyncedLiveCount     int               `json:"synced_live_count"`
+	LivePendingCount    int               `json:"live_pending_count"`
+	LockedPendingCount  int               `json:"locked_pending_count"`
+	SkippedCount        int               `json:"skipped_count"`
+	UnsupportedCount    int               `json:"unsupported_count"`
+	SourceDeletedCount  int               `json:"source_deleted_count"`
+	PreparingCount      int               `json:"preparing_count"`
+	SyncedBytes         int64             `json:"synced_bytes"`
+	QueuedBytes         int64             `json:"queued_bytes"`
+	PendingBytes        int64             `json:"pending_bytes"`
+	UnsupportedBytes    int64             `json:"unsupported_bytes"`
+	SourceDeletedBytes  int64             `json:"source_deleted_bytes"`
+	ResidentCapGB       int64             `json:"resident_cap_gb"`
+	LimitMode           string            `json:"limit_mode"`
+	MaxBatchGB          int64             `json:"max_batch_gb"`
+	MaxBatchCount       int               `json:"max_batch_count"`
+	LivePhotoMode       string            `json:"live_photo_mode"`
+	IncludeLocked       bool              `json:"include_locked"`
+	ExtFilterEnabled    bool              `json:"ext_filter_enabled"`
+	BlockedExts         string            `json:"blocked_exts"`
+	ExtAction           string            `json:"ext_action"`
+	RemuxEnabled        bool              `json:"remux_enabled"`
+	TranscodeEnabled    bool              `json:"transcode_enabled"`
+	RepairPreset        string            `json:"repair_preset"`
+	RepairCustomEnabled bool              `json:"repair_custom_enabled"`
+	RepairCustomArgs    string            `json:"repair_custom_args"`
+	WebDAVPrefix        string            `json:"webdav_prefix"`
+	WebDAVEnabled       bool              `json:"webdav_enabled"`
+	MetricsEnabled      bool              `json:"metrics_enabled"`
+	StatsCachedAt       time.Time         `json:"stats_cached_at"`
+	Media               MediaTelemetry    `json:"media"`
+	Yearly              []YearTelemetry   `json:"yearly"`
+	FormatStats         []plugin.ExtStat  `json:"format_stats"`
+	SizeBuckets         []SizeBucketStat  `json:"size_buckets"`
+	Daily               []DailyThroughput `json:"daily"`
+	Live                LiveMetrics       `json:"live"`
+	FFmpeg              FFmpegToolState   `json:"ffmpeg"`
+	Autopilot           AutopilotConfig   `json:"autopilot"`
+	ActiveBatches       []BatchLease      `json:"active_batches"`
+	Batches             []BatchSummary    `json:"batches"`
+	RecentEvents        []AuditEvent      `json:"recent_events"`
 }
 
 type MemberOverview struct {
@@ -237,8 +244,8 @@ type cachedImmichStats struct {
 }
 
 type RelayManager struct {
-	opMu           sync.Mutex   // 串行化批次变更/对账等含网络 I/O 的流程（严禁在持 mu 时获取 opMu）
-	mu             sync.RWMutex // 仅保护内存状态 (limits/autopilot/cache)
+	opMu           sync.Mutex
+	mu             sync.RWMutex
 	slug           string
 	displayName    string
 	cfg            *config.Config
@@ -558,39 +565,42 @@ func (m *RelayManager) Status(ctx context.Context, forceRefresh bool, window str
 	m.mu.RUnlock()
 
 	return &StatusSnapshot{
-		UserSlug:           m.slug,
-		UserName:           m.displayName,
-		ImmichExternalURL:  m.cfg.Immich.ExternalURL,
-		QueuedCount:        c.queued.Total,
-		SyncedCount:        c.synced.Total,
-		PendingCount:       c.pending.Total,
-		SyncedLiveCount:    c.synced.LiveCount,
-		LivePendingCount:   c.pending.LiveCount,
-		LockedPendingCount: c.pending.LockedCount,
-		SkippedCount:       c.skipped,
-		UnsupportedCount:   c.unsupported.Total,
-		SourceDeletedCount: srcDelCount,
-		PreparingCount:     prepCount,
-		SyncedBytes:        c.synced.Bytes,
-		QueuedBytes:        c.queued.Bytes,
-		PendingBytes:       c.pending.Bytes,
-		UnsupportedBytes:   c.unsupported.Bytes,
-		SourceDeletedBytes: srcDelBytes,
-		ResidentCapGB:      maxPixelResidentBytes / (1024 * 1024 * 1024),
-		LimitMode:          lim.Mode,
-		MaxBatchGB:         lim.MaxBatchGB,
-		MaxBatchCount:      lim.MaxBatchCount,
-		LivePhotoMode:      lim.LivePhotoMode,
-		IncludeLocked:      lim.IncludeLocked,
-		ExtFilterEnabled:   lim.ExtFilterEnabled,
-		BlockedExts:        lim.BlockedExts,
-		ExtAction:          lim.ExtAction,
-		RemuxEnabled:       lim.RemuxEnabled,
-		TranscodeEnabled:   lim.TranscodeEnabled,
-		WebDAVPrefix:       m.cfg.WebDAV.Prefix,
-		WebDAVEnabled:      webdavOn,
-		MetricsEnabled:     metricsOn,
-		StatsCachedAt:      c.fetchedAt,
+		UserSlug:            m.slug,
+		UserName:            m.displayName,
+		ImmichExternalURL:   m.cfg.Immich.ExternalURL,
+		QueuedCount:         c.queued.Total,
+		SyncedCount:         c.synced.Total,
+		PendingCount:        c.pending.Total,
+		SyncedLiveCount:     c.synced.LiveCount,
+		LivePendingCount:    c.pending.LiveCount,
+		LockedPendingCount:  c.pending.LockedCount,
+		SkippedCount:        c.skipped,
+		UnsupportedCount:    c.unsupported.Total,
+		SourceDeletedCount:  srcDelCount,
+		PreparingCount:      prepCount,
+		SyncedBytes:         c.synced.Bytes,
+		QueuedBytes:         c.queued.Bytes,
+		PendingBytes:        c.pending.Bytes,
+		UnsupportedBytes:    c.unsupported.Bytes,
+		SourceDeletedBytes:  srcDelBytes,
+		ResidentCapGB:       maxPixelResidentBytes / (1024 * 1024 * 1024),
+		LimitMode:           lim.Mode,
+		MaxBatchGB:          lim.MaxBatchGB,
+		MaxBatchCount:       lim.MaxBatchCount,
+		LivePhotoMode:       lim.LivePhotoMode,
+		IncludeLocked:       lim.IncludeLocked,
+		ExtFilterEnabled:    lim.ExtFilterEnabled,
+		BlockedExts:         lim.BlockedExts,
+		ExtAction:           lim.ExtAction,
+		RemuxEnabled:        lim.RemuxEnabled,
+		TranscodeEnabled:    lim.TranscodeEnabled,
+		RepairPreset:        lim.RepairPreset,
+		RepairCustomEnabled: lim.RepairCustomEnabled,
+		RepairCustomArgs:    lim.RepairCustomArgs,
+		WebDAVPrefix:        m.cfg.WebDAV.Prefix,
+		WebDAVEnabled:       webdavOn,
+		MetricsEnabled:      metricsOn,
+		StatsCachedAt:       c.fetchedAt,
 		Media: MediaTelemetry{
 			ImagesSynced:  c.synced.Images,
 			ImagesPending: c.pending.Images,
@@ -613,27 +623,24 @@ func (m *RelayManager) Status(ctx context.Context, forceRefresh bool, window str
 func (m *RelayManager) UpdateLimits(in RelayLimits) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if in.Mode != "size" && in.Mode != "count" && in.Mode != "both" {
-		in.Mode = "size"
-	}
-	if in.LivePhotoMode != "skip_live" && in.LivePhotoMode != "still_only" && in.LivePhotoMode != "pair" {
-		in.LivePhotoMode = "still_only"
-	}
-	if in.ExtAction != "skip" && in.ExtAction != "mark_unsupported" {
-		in.ExtAction = "skip"
-	}
+	normalizeRelayLimits(&in)
 	if in.MaxBatchGB < 1 {
 		in.MaxBatchGB = 1
 	}
 	if in.MaxBatchCount < 10 {
 		in.MaxBatchCount = 10
 	}
+	if in.RepairCustomEnabled {
+		if _, err := parseFFmpegArgs(in.RepairCustomArgs); err != nil {
+			return err
+		}
+	}
 	if err := saveRelayLimits(m.db, m.slug, in); err != nil {
 		return err
 	}
 	m.limits = in
 	m.cache = nil
-	slog.Info("更新拉取策略", "user", m.slug, "mode", in.Mode, "gb", in.MaxBatchGB, "cnt", in.MaxBatchCount, "live", in.LivePhotoMode, "ext_filter", in.ExtFilterEnabled, "remux", in.RemuxEnabled, "transcode", in.TranscodeEnabled)
+	slog.Info("更新拉取策略", "user", m.slug, "mode", in.Mode, "gb", in.MaxBatchGB, "cnt", in.MaxBatchCount, "repair", in.RepairPreset, "custom_repair", in.RepairCustomEnabled)
 	return nil
 }
 
@@ -669,7 +676,7 @@ func (m *RelayManager) loadActiveBatches() ([]BatchLease, error) {
 func (m *RelayManager) queryBatchItems(batchSeq int64) ([]RelayItem, error) {
 	rows, err := m.db.Query(`
 		SELECT row_id, batch_seq, asset_id, virtual_name, original_name, media_type,
-		       visibility, live_video_id, is_live, force_transcode, cache_path, transcode_info,
+		       visibility, live_video_id, is_live, force_transcode, repair_spec, cache_path, transcode_info,
 		       size_bytes, file_created_at, state, queued_at, pulled_at, freed_at, synced_at
 		FROM batch_items WHERE user_slug = ? AND batch_seq = ? ORDER BY row_id ASC`, m.slug, batchSeq)
 	if err != nil {
@@ -683,7 +690,7 @@ func (m *RelayManager) queryBatchItems(batchSeq int64) ([]RelayItem, error) {
 		var isLiveInt, forceInt int
 		if err := rows.Scan(
 			&it.RowID, &it.BatchSeq, &it.ID, &it.VirtualName, &it.OriginalName,
-			&it.Type, &it.Visibility, &it.LiveVideoID, &isLiveInt, &forceInt, &it.CachePath, &it.TranscodeInfo,
+			&it.Type, &it.Visibility, &it.LiveVideoID, &isLiveInt, &forceInt, &it.RepairSpec, &it.CachePath, &it.TranscodeInfo,
 			&it.Size, &it.FileCreatedAt, &it.State,
 			&it.QueuedAt, &it.PulledAt, &it.FreedAt, &it.SyncedAt,
 		); err != nil {
@@ -721,20 +728,6 @@ func (m *RelayManager) loadBatchSummaries(limit int) ([]BatchSummary, error) {
 		out = append(out, s)
 	}
 	return out, rows.Err()
-}
-
-// IsKnownInactiveDAVName 用于拦截 rclone sync 对手机残留旧文件（已转入修复批/源端清理等）发起的 PUT 写回，避免同步报错中断
-func (m *RelayManager) IsKnownInactiveDAVName(name string) (RelayItem, bool) {
-	var it RelayItem
-	err := m.db.QueryRow(`
-		SELECT asset_id, virtual_name, file_created_at
-		FROM batch_items
-		WHERE user_slug = ? AND virtual_name = ? AND state IN ('REPAIRED_OUT', 'SOURCE_DELETED', 'SKIPPED', 'UNSUPPORTED')
-		ORDER BY row_id DESC LIMIT 1`, m.slug, name).Scan(&it.ID, &it.VirtualName, &it.FileCreatedAt)
-	if err != nil {
-		return RelayItem{}, false
-	}
-	return it, true
 }
 
 func (m *RelayManager) loadDailyThroughput(days int) ([]DailyThroughput, error) {
@@ -794,6 +787,19 @@ func (m *RelayManager) loadRecentEvents(limit int) ([]AuditEvent, error) {
 
 func (m *RelayManager) GetBatchItems(batchSeq int64) ([]RelayItem, error) {
 	return m.queryBatchItems(batchSeq)
+}
+
+func (m *RelayManager) IsKnownInactiveDAVName(name string) (RelayItem, bool) {
+	var it RelayItem
+	err := m.db.QueryRow(`
+		SELECT asset_id, virtual_name, file_created_at
+		FROM batch_items
+		WHERE user_slug = ? AND virtual_name = ? AND state IN ('REPAIRED_OUT', 'SOURCE_DELETED', 'SKIPPED', 'UNSUPPORTED')
+		ORDER BY row_id DESC LIMIT 1`, m.slug, name).Scan(&it.ID, &it.VirtualName, &it.FileCreatedAt)
+	if err != nil {
+		return RelayItem{}, false
+	}
+	return it, true
 }
 
 func (m *RelayManager) TraceAssets(query, stateFilter, extFilter string, limit int) (TraceResult, error) {
@@ -859,7 +865,7 @@ func (m *RelayManager) TraceAssets(query, stateFilter, extFilter string, limit i
 	listArgs := append(append([]any(nil), args...), limit)
 	rows, err := m.db.Query(`
 		SELECT row_id, batch_seq, asset_id, virtual_name, original_name, media_type,
-		       visibility, live_video_id, is_live, force_transcode, cache_path, transcode_info,
+		       visibility, live_video_id, is_live, force_transcode, repair_spec, cache_path, transcode_info,
 		       size_bytes, file_created_at, state, queued_at, pulled_at, freed_at, synced_at
 		FROM batch_items
 		WHERE `+whereSQL+`
@@ -875,7 +881,7 @@ func (m *RelayManager) TraceAssets(query, stateFilter, extFilter string, limit i
 		var isLiveInt, forceInt int
 		if err := rows.Scan(
 			&it.RowID, &it.BatchSeq, &it.ID, &it.VirtualName, &it.OriginalName,
-			&it.Type, &it.Visibility, &it.LiveVideoID, &isLiveInt, &forceInt, &it.CachePath, &it.TranscodeInfo,
+			&it.Type, &it.Visibility, &it.LiveVideoID, &isLiveInt, &forceInt, &it.RepairSpec, &it.CachePath, &it.TranscodeInfo,
 			&it.Size, &it.FileCreatedAt, &it.State,
 			&it.QueuedAt, &it.PulledAt, &it.FreedAt, &it.SyncedAt,
 		); err != nil {
@@ -929,6 +935,20 @@ func formatPolicySummary(lim RelayLimits) string {
 		ffPart = "拦截:" + lim.BlockedExts
 	}
 	return fmt.Sprintf("%s · iOS实况=%s · %s", limPart, liveLabel, ffPart)
+}
+
+func formatRepairPolicy(spec RepairSpec) string {
+	if spec.CustomEnabled {
+		return "FFmpeg 修复 [自定义参数]"
+	}
+	switch spec.Preset {
+	case "hevc_10bit":
+		return "FFmpeg 修复 [10-bit HEVC]"
+	case "remux_mp4":
+		return "FFmpeg 修复 [无损洗容器]"
+	default:
+		return "FFmpeg 修复 [8-bit H.264/AAC]"
+	}
 }
 
 func (m *RelayManager) NextBatch(ctx context.Context, actor string) (*BatchLease, error) {
@@ -1148,8 +1168,8 @@ done:
 	}
 
 	stmt, err := tx.Prepare(`
-		INSERT INTO batch_items(user_slug, batch_seq, asset_id, virtual_name, original_name, media_type, visibility, live_video_id, is_live, force_transcode, cache_path, transcode_info, size_bytes, file_created_at, state, queued_at)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+		INSERT INTO batch_items(user_slug, batch_seq, asset_id, virtual_name, original_name, media_type, visibility, live_video_id, is_live, force_transcode, repair_spec, cache_path, transcode_info, size_bytes, file_created_at, state, queued_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
 	if err != nil {
 		_ = tx.Rollback()
 		return nil, err
@@ -1165,7 +1185,7 @@ done:
 		if items[i].ForceTranscode {
 			forceInt = 1
 		}
-		if _, err := stmt.Exec(m.slug, seq, items[i].ID, items[i].VirtualName, items[i].OriginalName, items[i].Type, items[i].Visibility, items[i].LiveVideoID, isLiveInt, forceInt, items[i].CachePath, items[i].TranscodeInfo, items[i].Size, items[i].FileCreatedAt, items[i].State, ts); err != nil {
+		if _, err := stmt.Exec(m.slug, seq, items[i].ID, items[i].VirtualName, items[i].OriginalName, items[i].Type, items[i].Visibility, items[i].LiveVideoID, isLiveInt, forceInt, items[i].RepairSpec, items[i].CachePath, items[i].TranscodeInfo, items[i].Size, items[i].FileCreatedAt, items[i].State, ts); err != nil {
 			stmt.Close()
 			_ = tx.Rollback()
 			return nil, err
@@ -1193,11 +1213,39 @@ done:
 	return &BatchLease{BatchSeq: seq, Status: "ACTIVE", Actor: actor, Policy: policyText, CreatedAt: ts, Items: loaded}, nil
 }
 
-// CreateRepairBatch 创建专属 FFmpeg 强制修复批次（支持指定选中视频或一键捞回全部 UNSUPPORTED 视频）
-func (m *RelayManager) CreateRepairBatch(ctx context.Context, assetIDs []string, fromUnsupported bool, actor string) (*BatchLease, error) {
+func (m *RelayManager) CreateRepairBatch(ctx context.Context, assetIDs []string, fromUnsupported bool, preset string, customEnabled *bool, customArgs *string, actor string) (*BatchLease, error) {
 	if m.tools == nil || !m.tools.IsReady() {
-		return nil, errors.New("请先在「格式/FFmpeg」面板下载安装 FFmpeg 工具")
+		return nil, errors.New("请先在「FFmpeg/高级筛选」面板下载安装 FFmpeg 工具")
 	}
+
+	m.mu.RLock()
+	spec := RepairSpec{
+		Preset:        m.limits.RepairPreset,
+		CustomEnabled: m.limits.RepairCustomEnabled,
+		CustomArgs:    m.limits.RepairCustomArgs,
+	}
+	m.mu.RUnlock()
+
+	if preset == "h264_8bit" || preset == "hevc_10bit" || preset == "remux_mp4" {
+		spec.Preset = preset
+	}
+	if customEnabled != nil {
+		spec.CustomEnabled = *customEnabled
+	}
+	if customArgs != nil {
+		spec.CustomArgs = *customArgs
+	}
+	if spec.Preset != "h264_8bit" && spec.Preset != "hevc_10bit" && spec.Preset != "remux_mp4" {
+		spec.Preset = "h264_8bit"
+	}
+	if spec.CustomEnabled {
+		if _, err := parseFFmpegArgs(spec.CustomArgs); err != nil {
+			return nil, err
+		}
+	}
+	specBytes, _ := json.Marshal(spec)
+	specJSON := string(specBytes)
+	policyText := formatRepairPolicy(spec)
 
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
@@ -1250,7 +1298,8 @@ func (m *RelayManager) CreateRepairBatch(ctx context.Context, assetIDs []string,
 					Type:           a.Type,
 					Visibility:     vis,
 					ForceTranscode: true,
-					TranscodeInfo:  "排队等待 FFmpeg 强制修复",
+					RepairSpec:     specJSON,
+					TranscodeInfo:  "排队等待 " + policyText,
 					Size:           sz,
 					FileCreatedAt:  a.FileCreatedAt.Format(time.RFC3339),
 					State:          StatePreparing,
@@ -1298,7 +1347,8 @@ func (m *RelayManager) CreateRepairBatch(ctx context.Context, assetIDs []string,
 						LiveVideoID:    it.LiveVideoID,
 						IsLive:         it.IsLive,
 						ForceTranscode: true,
-						TranscodeInfo:  "排队等待 FFmpeg 强制修复",
+						RepairSpec:     specJSON,
+						TranscodeInfo:  "排队等待 " + policyText,
 						Size:           it.Size,
 						FileCreatedAt:  it.FileCreatedAt,
 						State:          StatePreparing,
@@ -1310,7 +1360,6 @@ func (m *RelayManager) CreateRepairBatch(ctx context.Context, assetIDs []string,
 			}
 		}
 
-		// 若部分 ID 来自历史 UNSUPPORTED / SKIPPED 追溯表，直接从 Immich 核查补齐
 		for id := range want {
 			if seen[id] {
 				continue
@@ -1344,7 +1393,8 @@ func (m *RelayManager) CreateRepairBatch(ctx context.Context, assetIDs []string,
 					Type:           d.Type,
 					Visibility:     vis,
 					ForceTranscode: true,
-					TranscodeInfo:  "排队等待 FFmpeg 强制修复",
+					RepairSpec:     specJSON,
+					TranscodeInfo:  "排队等待 " + policyText,
 					Size:           sz,
 					FileCreatedAt:  d.FileCreatedAt,
 					State:          StatePreparing,
@@ -1396,12 +1446,11 @@ func (m *RelayManager) CreateRepairBatch(ctx context.Context, assetIDs []string,
 		return nil, err
 	}
 
-	// 将在 Immich 已删的旧条目关闭，将进入修复批次的旧条目标记为 REPAIRED_OUT
 	for _, s := range seeds {
 		if deletedSet[s.item.ID] && s.oldRowID > 0 {
 			_, _ = tx.Exec(`UPDATE batch_items SET state = ?, cache_path = '' WHERE row_id = ?`, StateSourceDeleted, s.oldRowID)
 		} else if s.oldRowID > 0 {
-			_, _ = tx.Exec(`UPDATE batch_items SET state = ?, cache_path = '' WHERE row_id = ?`, StateRepairedOut, s.oldRowID)
+			_, _ = tx.Exec(`UPDATE batch_items SET state = ?, cache_path = '', transcode_info = '已移入修复批次' WHERE row_id = ?`, StateRepairedOut, s.oldRowID)
 		} else if fromUnsupported && !deletedSet[s.item.ID] {
 			_, _ = tx.Exec(`UPDATE batch_items SET state = ? WHERE user_slug = ? AND asset_id = ? AND state = ?`, StateRepairedOut, m.slug, s.item.ID, StateUnsupported)
 		}
@@ -1416,7 +1465,6 @@ func (m *RelayManager) CreateRepairBatch(ctx context.Context, assetIDs []string,
 
 	var seq int64
 	if len(validIDs) > 0 {
-		policyText := "FFmpeg 强制修复 (8-bit H.264/AAC)"
 		res, err := tx.Exec(`INSERT INTO batches(user_slug, status, actor, policy, created_at) VALUES(?, 'ACTIVE', ?, ?, ?)`, m.slug, "repair", policyText, ts)
 		if err != nil {
 			_ = tx.Rollback()
@@ -1429,8 +1477,8 @@ func (m *RelayManager) CreateRepairBatch(ctx context.Context, assetIDs []string,
 		}
 
 		stmt, err := tx.Prepare(`
-			INSERT INTO batch_items(user_slug, batch_seq, asset_id, virtual_name, original_name, media_type, visibility, live_video_id, is_live, force_transcode, cache_path, transcode_info, size_bytes, file_created_at, state, queued_at)
-			VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+			INSERT INTO batch_items(user_slug, batch_seq, asset_id, virtual_name, original_name, media_type, visibility, live_video_id, is_live, force_transcode, repair_spec, cache_path, transcode_info, size_bytes, file_created_at, state, queued_at)
+			VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
 		if err != nil {
 			_ = tx.Rollback()
 			return nil, err
@@ -1444,7 +1492,7 @@ func (m *RelayManager) CreateRepairBatch(ctx context.Context, assetIDs []string,
 			if it.IsLive {
 				isLiveInt = 1
 			}
-			if _, err := stmt.Exec(m.slug, seq, it.ID, it.VirtualName, it.OriginalName, it.Type, it.Visibility, it.LiveVideoID, isLiveInt, 1, "", it.TranscodeInfo, it.Size, it.FileCreatedAt, StatePreparing, ts); err != nil {
+			if _, err := stmt.Exec(m.slug, seq, it.ID, it.VirtualName, it.OriginalName, it.Type, it.Visibility, it.LiveVideoID, isLiveInt, 1, it.RepairSpec, "", it.TranscodeInfo, it.Size, it.FileCreatedAt, StatePreparing, ts); err != nil {
 				stmt.Close()
 				_ = tx.Rollback()
 				return nil, err
@@ -1459,7 +1507,7 @@ func (m *RelayManager) CreateRepairBatch(ctx context.Context, assetIDs []string,
 
 	cleanupCachePaths(oldCachePaths)
 	if seq > 0 {
-		insertAudit(m.db, m.slug, "REPAIR_BATCH_CREATED", actor, seq, "", fmt.Sprintf("queued %d videos for forced FFmpeg repair", len(validIDs)))
+		insertAudit(m.db, m.slug, "REPAIR_BATCH_CREATED", actor, seq, "", fmt.Sprintf("queued %d videos (%s)", len(validIDs), policyText))
 	}
 	if len(deletedSet) > 0 {
 		insertAudit(m.db, m.slug, "RECONCILE_SOURCE_DELETED", actor, 0, "", fmt.Sprintf("detected %d deleted assets during repair setup", len(deletedSet)))
@@ -1480,7 +1528,7 @@ func (m *RelayManager) CreateRepairBatch(ctx context.Context, assetIDs []string,
 	if err != nil {
 		return nil, err
 	}
-	return &BatchLease{BatchSeq: seq, Status: "ACTIVE", Actor: "repair", Policy: "FFmpeg 强制修复 (8-bit H.264/AAC)", CreatedAt: ts, Items: loaded}, nil
+	return &BatchLease{BatchSeq: seq, Status: "ACTIVE", Actor: "repair", Policy: policyText, CreatedAt: ts, Items: loaded}, nil
 }
 
 func (m *RelayManager) ProcessPreparingOne(ctx context.Context) bool {
@@ -1489,19 +1537,20 @@ func (m *RelayManager) ProcessPreparingOne(ctx context.Context) bool {
 	}
 
 	var (
-		rowID    int64
-		batchSeq int64
-		assetID  string
-		virtName string
-		origName string
-		forceInt int
+		rowID      int64
+		batchSeq   int64
+		assetID    string
+		virtName   string
+		origName   string
+		forceInt   int
+		repairSpec string
 	)
 	err := m.db.QueryRow(`
-		SELECT i.row_id, i.batch_seq, i.asset_id, i.virtual_name, i.original_name, i.force_transcode
+		SELECT i.row_id, i.batch_seq, i.asset_id, i.virtual_name, i.original_name, i.force_transcode, i.repair_spec
 		FROM batch_items i
 		INNER JOIN batches b ON b.seq = i.batch_seq
 		WHERE i.user_slug = ? AND b.status = 'ACTIVE' AND i.state = 'PREPARING'
-		ORDER BY i.row_id ASC LIMIT 1`, m.slug).Scan(&rowID, &batchSeq, &assetID, &virtName, &origName, &forceInt)
+		ORDER BY i.row_id ASC LIMIT 1`, m.slug).Scan(&rowID, &batchSeq, &assetID, &virtName, &origName, &forceInt, &repairSpec)
 	if err != nil {
 		return false
 	}
@@ -1545,20 +1594,34 @@ func (m *RelayManager) ProcessPreparingOne(ctx context.Context) bool {
 		return true
 	}
 
-	level := ClassifyVideoLevel(ext, probe)
 	if forceTranscode {
-		level = 2
+		spec := RepairSpec{Preset: "h264_8bit"}
+		if repairSpec != "" {
+			_ = json.Unmarshal([]byte(repairSpec), &spec)
+		}
+		dstPath := filepath.Join(m.tools.cacheDir, fmt.Sprintf("%d_%s.mp4", rowID, assetID))
+		tagMsg, err := m.tools.TranscodeWithSpec(ctx, srcPath, dstPath, probe, spec)
+		if err != nil {
+			m.markPrepUnsupported(ctx, rowID, batchSeq, assetID, err.Error())
+			return true
+		}
+		info, _ := os.Stat(dstPath)
+		newSize := info.Size()
+		newVirt := strings.TrimSuffix(virtName, filepath.Ext(virtName)) + ".mp4"
+		res, err := m.db.Exec(`UPDATE batch_items SET state = ?, virtual_name = ?, size_bytes = ?, cache_path = ?, transcode_info = ? WHERE row_id = ? AND state = ?`,
+			StateQueued, newVirt, newSize, dstPath, tagMsg, rowID, StatePreparing)
+		if err != nil || rowsAffectedZero(res) {
+			_ = os.Remove(dstPath)
+		}
+		m.invalidateCache()
+		return true
 	}
 
+	level := ClassifyVideoLevel(ext, probe)
 	switch level {
 	case 0:
-		res, err := m.db.Exec(`UPDATE batch_items SET state = ?, transcode_info = ? WHERE row_id = ? AND state = ?`,
+		_, _ = m.db.Exec(`UPDATE batch_items SET state = ?, transcode_info = ? WHERE row_id = ? AND state = ?`,
 			StateQueued, "Level0: 原生兼容直通", rowID, StatePreparing)
-		if err != nil {
-			slog.Warn("更新 Level0 状态失败", "err", err)
-		} else {
-			_, _ = res.RowsAffected()
-		}
 	case 1:
 		if !remuxOn {
 			m.markPrepUnsupported(ctx, rowID, batchSeq, assetID, fmt.Sprintf("Level1(%s %s) 未开启无损换壳开关", probe.VideoCodec, ext))
@@ -1578,7 +1641,7 @@ func (m *RelayManager) ProcessPreparingOne(ctx context.Context) bool {
 			_ = os.Remove(dstPath)
 		}
 	default:
-		if !forceTranscode && !transcodeOn {
+		if !transcodeOn {
 			m.markPrepUnsupported(ctx, rowID, batchSeq, assetID, fmt.Sprintf("Level2(%s %s) 10-bit/HDR 需开启有损转码", probe.VideoCodec, probe.PixFmt))
 			return true
 		}
@@ -1590,12 +1653,8 @@ func (m *RelayManager) ProcessPreparingOne(ctx context.Context) bool {
 		info, _ := os.Stat(dstPath)
 		newSize := info.Size()
 		newVirt := strings.TrimSuffix(virtName, filepath.Ext(virtName)) + ".mp4"
-		tagMsg := fmt.Sprintf("Level2: %s(%s)->8bit H.264", probe.VideoCodec, probe.PixFmt)
-		if forceTranscode {
-			tagMsg = fmt.Sprintf("Repair: %s(%s)->8bit H.264/AAC", probe.VideoCodec, probe.PixFmt)
-		}
 		res, err := m.db.Exec(`UPDATE batch_items SET state = ?, virtual_name = ?, size_bytes = ?, cache_path = ?, transcode_info = ? WHERE row_id = ? AND state = ?`,
-			StateQueued, newVirt, newSize, dstPath, tagMsg, rowID, StatePreparing)
+			StateQueued, newVirt, newSize, dstPath, fmt.Sprintf("Level2: %s(%s)->8bit H.264", probe.VideoCodec, probe.PixFmt), rowID, StatePreparing)
 		if err != nil || rowsAffectedZero(res) {
 			_ = os.Remove(dstPath)
 		}
@@ -1655,7 +1714,6 @@ func cleanupCachePaths(paths []string) {
 	}
 }
 
-// probeMissingOrTrashed 并发检查一批 ID 在 Immich 是否已被删除或移入回收站
 func (m *RelayManager) probeMissingOrTrashed(ctx context.Context, ids []string) map[string]bool {
 	unique := make([]string, 0, len(ids))
 	seen := make(map[string]bool, len(ids))
@@ -1700,7 +1758,6 @@ func (m *RelayManager) probeMissingOrTrashed(ctx context.Context, ids []string) 
 	return deleted
 }
 
-// tagWithHeal 尝试给资产打标；若因部分资产已在 Immich 删除而失败，则自动剔除已删项后重试
 func (m *RelayManager) tagWithHeal(ctx context.Context, tagID string, ids []string) (validIDs []string, deletedSet map[string]bool, err error) {
 	deletedSet = make(map[string]bool)
 	if len(ids) == 0 {
@@ -1731,7 +1788,6 @@ func (m *RelayManager) tagWithHeal(ctx context.Context, tagID string, ids []stri
 	return validIDs, deletedSet, nil
 }
 
-// ReconcileActiveAssets 主动核对活跃队列资产是否已在 Immich 删除/移入回收站，并自动收口
 func (m *RelayManager) ReconcileActiveAssets(ctx context.Context, actor string) (int, error) {
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
@@ -1922,7 +1978,6 @@ func (m *RelayManager) CommitBatch(ctx context.Context, batchSeq int64, onlyFree
 		return 0, err
 	}
 
-	// 审计日志严格放在 tx.Commit() 之后，彻底避免 MaxOpenConns=1 自死锁
 	for seq := range touchedSeqs {
 		if remainBySeq[seq] == 0 {
 			insertAudit(m.db, m.slug, "BATCH_COMMITTED", actor, seq, "", fmt.Sprintf("batch #%d fully committed", seq))
@@ -2204,7 +2259,6 @@ func (m *RelayManager) RollbackBatch(ctx context.Context, batchSeq int64, actor 
 	}
 	if len(rollbackIDs) > 0 {
 		if err := m.immich.UntagAssets(opCtx, m.queuedTag.ID, rollbackIDs); err != nil {
-			// 若因源端删片导致 Untag 整块报错，则剔除已删资产再重试
 			deleted := m.probeMissingOrTrashed(opCtx, rollbackIDs)
 			if len(deleted) > 0 {
 				var valid []string
@@ -2548,7 +2602,7 @@ func (m *RelayManager) UnskipAsset(ctx context.Context, assetID, actor string) e
 func (m *RelayManager) ListActiveDAVItems() []RelayItem {
 	rows, err := m.db.Query(`
 		SELECT i.row_id, i.batch_seq, i.asset_id, i.virtual_name, i.original_name, i.media_type,
-		       i.visibility, i.live_video_id, i.is_live, i.force_transcode, i.cache_path, i.transcode_info,
+		       i.visibility, i.live_video_id, i.is_live, i.force_transcode, i.repair_spec, i.cache_path, i.transcode_info,
 		       i.size_bytes, i.file_created_at, i.state, i.queued_at, i.pulled_at, i.freed_at, i.synced_at
 		FROM batch_items i
 		INNER JOIN batches b ON b.seq = i.batch_seq
@@ -2565,7 +2619,7 @@ func (m *RelayManager) ListActiveDAVItems() []RelayItem {
 		var isLiveInt, forceInt int
 		if err := rows.Scan(
 			&it.RowID, &it.BatchSeq, &it.ID, &it.VirtualName, &it.OriginalName,
-			&it.Type, &it.Visibility, &it.LiveVideoID, &isLiveInt, &forceInt, &it.CachePath, &it.TranscodeInfo,
+			&it.Type, &it.Visibility, &it.LiveVideoID, &isLiveInt, &forceInt, &it.RepairSpec, &it.CachePath, &it.TranscodeInfo,
 			&it.Size, &it.FileCreatedAt, &it.State,
 			&it.QueuedAt, &it.PulledAt, &it.FreedAt, &it.SyncedAt,
 		); err == nil {
@@ -2583,14 +2637,14 @@ func (m *RelayManager) FindActiveDAVItem(name string) (RelayItem, bool) {
 	var isLiveInt, forceInt int
 	err := m.db.QueryRow(`
 		SELECT i.row_id, i.batch_seq, i.asset_id, i.virtual_name, i.original_name, i.media_type,
-		       i.visibility, i.live_video_id, i.is_live, i.force_transcode, i.cache_path, i.transcode_info,
+		       i.visibility, i.live_video_id, i.is_live, i.force_transcode, i.repair_spec, i.cache_path, i.transcode_info,
 		       i.size_bytes, i.file_created_at, i.state, i.queued_at, i.pulled_at, i.freed_at, i.synced_at
 		FROM batch_items i
 		INNER JOIN batches b ON b.seq = i.batch_seq
 		WHERE i.user_slug = ? AND b.status = 'ACTIVE' AND i.virtual_name = ? AND i.state IN ('QUEUED', 'PULLED')
 		LIMIT 1`, m.slug, name).Scan(
 		&it.RowID, &it.BatchSeq, &it.ID, &it.VirtualName, &it.OriginalName,
-		&it.Type, &it.Visibility, &it.LiveVideoID, &isLiveInt, &forceInt, &it.CachePath, &it.TranscodeInfo,
+		&it.Type, &it.Visibility, &it.LiveVideoID, &isLiveInt, &forceInt, &it.RepairSpec, &it.CachePath, &it.TranscodeInfo,
 		&it.Size, &it.FileCreatedAt, &it.State,
 		&it.QueuedAt, &it.PulledAt, &it.FreedAt, &it.SyncedAt,
 	)

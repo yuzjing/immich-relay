@@ -18,9 +18,21 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/ulikunitz/xz"
 )
+
+const (
+	btbnLatestAPI    = "https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/latest"
+	btbnDirectTarURL = "https://github.com/BtbN/FFmpeg-Builds/releases/latest/download/ffmpeg-master-latest-linux64-gpl.tar.xz"
+)
+
+type RepairSpec struct {
+	Preset        string `json:"preset"`
+	CustomEnabled bool   `json:"custom_enabled"`
+	CustomArgs    string `json:"custom_args"`
+}
 
 type FFmpegToolState struct {
 	Installed         bool   `json:"installed"`
@@ -33,7 +45,11 @@ type FFmpegToolState struct {
 	LatestPublishedAt string `json:"latest_published_at"`
 	CacheFiles        int    `json:"cache_files"`
 	CacheBytes        int64  `json:"cache_bytes"`
+	ToolsDir          string `json:"tools_dir"`
+	CacheDir          string `json:"cache_dir"`
+	ProxyEnabled      bool   `json:"proxy_enabled"`
 	ProxyURL          string `json:"proxy_url"`
+	MirrorURL         string `json:"mirror_url"`
 	LastError         string `json:"last_error"`
 }
 
@@ -46,20 +62,31 @@ type ToolManager struct {
 	state      FFmpegToolState
 }
 
-func NewToolManager(dataDir, defProxy string, db *sql.DB) (*ToolManager, error) {
-	toolsDir := filepath.Join(dataDir, "tools")
+func NewToolManager(dataDir, cacheDirCfg, toolsDirCfg string, defProxyEnabled bool, defProxy, defMirror string, db *sql.DB) (*ToolManager, error) {
 	cacheDir := filepath.Join(dataDir, "transcode-cache")
+	if strings.TrimSpace(cacheDirCfg) != "" {
+		cacheDir = filepath.Join(strings.TrimSpace(cacheDirCfg), "transcode")
+	}
+
+	toolsDir := filepath.Join(dataDir, "tools")
+	if strings.TrimSpace(toolsDirCfg) != "" {
+		toolsDir = strings.TrimSpace(toolsDirCfg)
+	} else if strings.TrimSpace(cacheDirCfg) != "" {
+		toolsDir = filepath.Join(strings.TrimSpace(cacheDirCfg), "tools")
+	}
+
 	if err := os.MkdirAll(toolsDir, 0o755); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("创建 tools_dir 失败: %w", err)
 	}
 	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("创建 cache_dir 失败: %w", err)
 	}
+
 	tm := &ToolManager{
 		db:       db,
 		toolsDir: toolsDir,
 		cacheDir: cacheDir,
-		state:    loadFFmpegState(db, defProxy),
+		state:    loadFFmpegState(db, defProxyEnabled, defProxy, defMirror),
 	}
 	tm.refreshLocalBinaryState()
 	return tm, nil
@@ -81,6 +108,8 @@ func (t *ToolManager) refreshLocalBinaryState() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
+	t.state.ToolsDir = t.toolsDir
+	t.state.CacheDir = t.cacheDir
 	s1, err1 := os.Stat(t.ffmpegPath())
 	s2, err2 := os.Stat(t.ffprobePath())
 	if err1 == nil && err2 == nil {
@@ -112,6 +141,18 @@ func (t *ToolManager) Snapshot() FFmpegToolState {
 	return cp
 }
 
+func (t *ToolManager) UpdateNetworkSettings(proxyEnabled *bool, proxyURL, mirrorURL string) FFmpegToolState {
+	t.mu.Lock()
+	if proxyEnabled != nil {
+		t.state.ProxyEnabled = *proxyEnabled
+	}
+	t.state.ProxyURL = strings.TrimSpace(proxyURL)
+	t.state.MirrorURL = strings.TrimSpace(mirrorURL)
+	_ = saveFFmpegState(t.db, t.state)
+	t.mu.Unlock()
+	return t.Snapshot()
+}
+
 func (t *ToolManager) cacheStats() (int, int64) {
 	entries, err := os.ReadDir(t.cacheDir)
 	if err != nil {
@@ -128,6 +169,14 @@ func (t *ToolManager) cacheStats() (int, int64) {
 		}
 	}
 	return cnt, sum
+}
+
+func applyGitHubMirror(mirrorURL, targetURL string) string {
+	m := strings.TrimSpace(mirrorURL)
+	if m == "" {
+		return targetURL
+	}
+	return strings.TrimRight(m, "/") + "/" + targetURL
 }
 
 func buildToolHTTPClient(proxyURL string, timeout time.Duration) (*http.Client, error) {
@@ -151,62 +200,81 @@ type ghRelease struct {
 	} `json:"assets"`
 }
 
-func (t *ToolManager) fetchLatestRelease(ctx context.Context, proxyURL string) (*ghRelease, string, error) {
-	hc, err := buildToolHTTPClient(proxyURL, 30*time.Second)
+func (t *ToolManager) fetchLatestRelease(ctx context.Context, proxyURL, mirrorURL string) (*ghRelease, string, error) {
+	hc, err := buildToolHTTPClient(proxyURL, 25*time.Second)
 	if err != nil {
 		return nil, "", err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/latest", nil)
-	if err != nil {
-		return nil, "", err
-	}
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("User-Agent", "immich-relay")
 
-	resp, err := hc.Do(req)
-	if err != nil {
-		return nil, "", err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode >= 300 {
-		return nil, "", fmt.Errorf("GitHub API 返回 %d", resp.StatusCode)
-	}
-	var rel ghRelease
-	if err := json.NewDecoder(resp.Body).Decode(&rel); err != nil {
-		return nil, "", err
-	}
-	var fallbackURL string
-	for _, a := range rel.Assets {
-		if strings.HasSuffix(a.Name, "-linux64-gpl.tar.xz") {
-			if strings.Contains(a.Name, "master") {
-				return &rel, a.BrowserDownloadURL, nil
-			}
-			if fallbackURL == "" {
-				fallbackURL = a.BrowserDownloadURL
+	// 1. 优先尝试 GitHub REST API（仅当未强制仅走镜像且可直通时取精确 tag 与时间）
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, btbnLatestAPI, nil)
+	if err == nil {
+		req.Header.Set("Accept", "application/vnd.github+json")
+		req.Header.Set("User-Agent", "immich-relay")
+		if resp, err := hc.Do(req); err == nil {
+			defer resp.Body.Close()
+			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+				var rel ghRelease
+				if json.NewDecoder(resp.Body).Decode(&rel) == nil {
+					var fallbackURL string
+					for _, a := range rel.Assets {
+						if strings.HasSuffix(a.Name, "-linux64-gpl.tar.xz") {
+							if strings.Contains(a.Name, "master") {
+								return &rel, applyGitHubMirror(mirrorURL, a.BrowserDownloadURL), nil
+							}
+							if fallbackURL == "" {
+								fallbackURL = a.BrowserDownloadURL
+							}
+						}
+					}
+					if fallbackURL != "" {
+						return &rel, applyGitHubMirror(mirrorURL, fallbackURL), nil
+					}
+				}
 			}
 		}
 	}
-	if fallbackURL == "" {
-		return nil, "", errors.New("未在 BtbN Release 中找到 linux64-gpl.tar.xz")
+
+	// 2. GitHub API 403 限流或不可达时，自动降级为直接探测固定最新版本下载链接（支持镜像前缀）
+	directURL := applyGitHubMirror(mirrorURL, btbnDirectTarURL)
+	headReq, err := http.NewRequestWithContext(ctx, http.MethodHead, directURL, nil)
+	if err != nil {
+		return nil, "", err
 	}
-	return &rel, fallbackURL, nil
+	headReq.Header.Set("User-Agent", "immich-relay")
+	headResp, err := hc.Do(headReq)
+	if err != nil {
+		return nil, "", fmt.Errorf("直连/镜像探测 FFmpeg 失败: %w", err)
+	}
+	headResp.Body.Close()
+	if headResp.StatusCode >= 400 {
+		return nil, "", fmt.Errorf("FFmpeg 下载源返回 HTTP %d", headResp.StatusCode)
+	}
+
+	pubAt := ""
+	if lm := headResp.Header.Get("Last-Modified"); lm != "" {
+		if parsed, err := http.ParseTime(lm); err == nil {
+			pubAt = parsed.Format(time.RFC3339)
+		}
+	}
+	return &ghRelease{TagName: "latest", PublishedAt: pubAt}, directURL, nil
 }
 
-func (t *ToolManager) CheckLatest(ctx context.Context, proxyURL string) (FFmpegToolState, error) {
-	if proxyURL != "" {
-		t.mu.Lock()
-		t.state.ProxyURL = proxyURL
-		_ = saveFFmpegState(t.db, t.state)
-		t.mu.Unlock()
-	} else {
-		t.mu.Lock()
-		proxyURL = t.state.ProxyURL
-		t.mu.Unlock()
+func (t *ToolManager) CheckLatest(ctx context.Context, proxyEnabled *bool, proxyURL, mirrorURL string, saveNet bool) (FFmpegToolState, error) {
+	if saveNet {
+		t.UpdateNetworkSettings(proxyEnabled, proxyURL, mirrorURL)
 	}
+	t.mu.Lock()
+	effProxy := ""
+	if t.state.ProxyEnabled {
+		effProxy = t.state.ProxyURL
+	}
+	effMirror := t.state.MirrorURL
+	t.mu.Unlock()
 
-	rel, _, err := t.fetchLatestRelease(ctx, proxyURL)
+	rel, _, err := t.fetchLatestRelease(ctx, effProxy, effMirror)
 	if err != nil {
+		t.setLastErr(err.Error())
 		return t.Snapshot(), err
 	}
 	t.mu.Lock()
@@ -218,30 +286,30 @@ func (t *ToolManager) CheckLatest(ctx context.Context, proxyURL string) (FFmpegT
 	return t.Snapshot(), nil
 }
 
-func (t *ToolManager) InstallOrUpdate(ctx context.Context, proxyURL string) error {
+func (t *ToolManager) InstallOrUpdate(ctx context.Context, proxyEnabled *bool, proxyURL, mirrorURL string, saveNet bool) error {
 	if !t.installing.CompareAndSwap(false, true) {
 		return errors.New("正在下载安装中，请勿重复触发")
 	}
 	defer t.installing.Store(false)
 
-	if proxyURL != "" {
-		t.mu.Lock()
-		t.state.ProxyURL = proxyURL
-		_ = saveFFmpegState(t.db, t.state)
-		t.mu.Unlock()
-	} else {
-		t.mu.Lock()
-		proxyURL = t.state.ProxyURL
-		t.mu.Unlock()
+	if saveNet {
+		t.UpdateNetworkSettings(proxyEnabled, proxyURL, mirrorURL)
 	}
+	t.mu.Lock()
+	effProxy := ""
+	if t.state.ProxyEnabled {
+		effProxy = t.state.ProxyURL
+	}
+	effMirror := t.state.MirrorURL
+	t.mu.Unlock()
 
-	rel, dlURL, err := t.fetchLatestRelease(ctx, proxyURL)
+	rel, dlURL, err := t.fetchLatestRelease(ctx, effProxy, effMirror)
 	if err != nil {
 		t.setLastErr(err.Error())
 		return err
 	}
 
-	hc, err := buildToolHTTPClient(proxyURL, 20*time.Minute)
+	hc, err := buildToolHTTPClient(effProxy, 20*time.Minute)
 	if err != nil {
 		t.setLastErr(err.Error())
 		return err
@@ -489,7 +557,6 @@ func (t *ToolManager) TranscodeToH264(ctx context.Context, srcPath, dstPath stri
 
 	vf := "scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p"
 	if p.ColorTransfer == "smpte2084" || p.ColorTransfer == "arib-std-b67" {
-		// 10-bit HDR 转 8-bit SDR 色调映射防止发灰
 		vf = "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p"
 	}
 
@@ -517,4 +584,138 @@ func (t *ToolManager) TranscodeToH264(ctx context.Context, srcPath, dstPath stri
 		return fmt.Errorf("transcode 失败: %v (%s)", err, string(out))
 	}
 	return os.Rename(tmp, dstPath)
+}
+
+func (t *ToolManager) TranscodeWithSpec(ctx context.Context, srcPath, dstPath string, p *VideoProbe, spec RepairSpec) (string, error) {
+	if spec.CustomEnabled {
+		tokens, err := parseFFmpegArgs(spec.CustomArgs)
+		if err != nil {
+			return "", err
+		}
+		tmp := dstPath + ".tmp.mp4"
+		_ = os.Remove(tmp)
+		args := make([]string, 0, 5+len(tokens)+1)
+		args = append(args, "-y", "-v", "error", "-i", srcPath)
+		args = append(args, tokens...)
+		args = append(args, tmp)
+
+		if out, err := exec.CommandContext(ctx, t.ffmpegPath(), args...).CombinedOutput(); err != nil {
+			_ = os.Remove(tmp)
+			return "", fmt.Errorf("自定义参数转码失败: %v (%s)", err, string(out))
+		}
+		if err := os.Rename(tmp, dstPath); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("Repair[Custom]: %s", spec.CustomArgs), nil
+	}
+
+	switch spec.Preset {
+	case "remux_mp4":
+		tmp := dstPath + ".tmp.mp4"
+		_ = os.Remove(tmp)
+		args := []string{
+			"-y", "-v", "error",
+			"-i", srcPath,
+			"-map", "0:v:0",
+			"-map", "0:a:0?",
+			"-sn", "-dn",
+			"-c:v", "copy",
+			"-c:a", "aac",
+			"-b:a", "192k",
+			"-movflags", "+faststart",
+			tmp,
+		}
+		if out, err := exec.CommandContext(ctx, t.ffmpegPath(), args...).CombinedOutput(); err != nil {
+			_ = os.Remove(tmp)
+			return "", fmt.Errorf("remux_mp4 失败: %v (%s)", err, string(out))
+		}
+		if err := os.Rename(tmp, dstPath); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("Repair[无损洗容器]: %s copy + AAC + faststart", p.VideoCodec), nil
+
+	case "hevc_10bit":
+		tmp := dstPath + ".tmp.mp4"
+		_ = os.Remove(tmp)
+		args := []string{
+			"-y", "-v", "error",
+			"-i", srcPath,
+			"-map", "0:v:0",
+			"-map", "0:a:0?",
+			"-sn", "-dn",
+			"-threads", "4",
+			"-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+			"-c:v", "libx265",
+			"-tag:v", "hvc1",
+			"-pix_fmt", "yuv420p10le",
+			"-crf", "20",
+			"-preset", "medium",
+			"-c:a", "aac",
+			"-b:a", "192k",
+			"-movflags", "+faststart",
+			tmp,
+		}
+		if out, err := exec.CommandContext(ctx, t.ffmpegPath(), args...).CombinedOutput(); err != nil {
+			_ = os.Remove(tmp)
+			return "", fmt.Errorf("hevc_10bit 转码失败: %v (%s)", err, string(out))
+		}
+		if err := os.Rename(tmp, dstPath); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("Repair[10-bit HEVC]: %s(%s)->10bit hvc1", p.VideoCodec, p.PixFmt), nil
+
+	default: // h264_8bit
+		if err := t.TranscodeToH264(ctx, srcPath, dstPath, p); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("Repair[8-bit H.264]: %s(%s)->8bit H.264/AAC", p.VideoCodec, p.PixFmt), nil
+	}
+}
+
+func parseFFmpegArgs(raw string) ([]string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, errors.New("自定义 FFmpeg 参数不能为空")
+	}
+	var args []string
+	var cur strings.Builder
+	var quote rune
+	escaped := false
+
+	for _, r := range raw {
+		switch {
+		case escaped:
+			cur.WriteRune(r)
+			escaped = false
+		case r == '\\' && quote != '\'':
+			escaped = true
+		case quote != 0:
+			if r == quote {
+				quote = 0
+			} else {
+				cur.WriteRune(r)
+			}
+		case r == '\'' || r == '"':
+			quote = r
+		case unicode.IsSpace(r):
+			if cur.Len() > 0 {
+				args = append(args, cur.String())
+				cur.Reset()
+			}
+		default:
+			cur.WriteRune(r)
+		}
+	}
+	if escaped || quote != 0 {
+		return nil, errors.New("自定义 FFmpeg 参数存在未闭合的引号或转义符")
+	}
+	if cur.Len() > 0 {
+		args = append(args, cur.String())
+	}
+	for _, a := range args {
+		if a == "-i" {
+			return nil, errors.New("自定义参数无需包含 -i 输入路径，只需填写编码与输出参数")
+		}
+	}
+	return args, nil
 }
