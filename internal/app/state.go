@@ -1016,6 +1016,26 @@ func (m *RelayManager) NextBatch(ctx context.Context, actor string) (*BatchLease
 		}
 	}
 
+	activeIDs := make(map[string]bool)
+	if aRows, err := m.db.Query(`
+		SELECT i.asset_id FROM batch_items i
+		INNER JOIN batches b ON b.seq = i.batch_seq
+		WHERE i.user_slug = ? AND b.status = 'ACTIVE' AND i.state IN ('PREPARING','QUEUED','PULLED','FREED_ON_PIXEL')`, m.slug); err != nil {
+		return nil, err
+	} else {
+		for aRows.Next() {
+			var aid string
+			if err := aRows.Scan(&aid); err == nil {
+				activeIDs[aid] = true
+			}
+		}
+		if err := aRows.Err(); err != nil {
+			aRows.Close()
+			return nil, err
+		}
+		aRows.Close()
+	}
+
 	exclude := []string{m.queuedTag.ID, m.syncedTag.ID, m.skipTag.ID, m.unsupportedTag.ID}
 
 	var items []RelayItem
@@ -1034,7 +1054,7 @@ func (m *RelayManager) NextBatch(ctx context.Context, actor string) (*BatchLease
 		}
 
 		for _, a := range assets {
-			if a.IsTrashed || a.IsOffline || a.OwnerID != m.user.ID {
+			if a.IsTrashed || a.IsOffline || a.OwnerID != m.user.ID || activeIDs[a.ID] {
 				continue
 			}
 			if a.Visibility == "hidden" {
